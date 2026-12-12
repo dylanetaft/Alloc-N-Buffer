@@ -12,6 +12,7 @@
  *   3 = item_count
  *   4 = pop_item via iterator (iterate to Nth item, pop it)
  *   5 = size
+ *   6 = set_gc_threshold_bytes (next 2 bytes = threshold LE, clamped > 0)
  *
  * Goal: no crashes, no ASAN/UBSAN violations under any input.
  */
@@ -25,7 +26,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
     size_t i = 0;
     while (i < size) {
-        uint8_t cmd = data[i++] % 6;
+        uint8_t cmd = data[i++] % 7;
 
         switch (cmd) {
         case 0: { /* push_item */
@@ -75,6 +76,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         }
         case 5: { /* size */
             ANB_slab_size(q);
+            break;
+        }
+        case 6: { /* set_gc_threshold_bytes */
+            if (i + 2 > size) goto done;
+            uint16_t threshold = read_u16(data + i);
+            i += 2;
+            if (threshold == 0) threshold = 1;
+            ANB_slab_set_gc_threshold_bytes(q, threshold);
             break;
         }
         }

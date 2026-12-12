@@ -21,6 +21,9 @@ You can also store structs as headers next to variable-length binary data within
 
 ANB_Slab_t *q = ANB_slab_create(1024);
 
+// Optional: compact sooner than the 64 KiB default GC threshold
+ANB_slab_set_gc_threshold_bytes(q, 16 * 1024);
+
 // Push some items
 ANB_slab_push_item(q, (const uint8_t *)"hello", 6);
 ANB_slab_push_item(q, (const uint8_t *)"world", 6);
@@ -90,6 +93,7 @@ As bytes are aligned, you may directly cast the returned pointer to a struct typ
 - Buffer and item index grow automatically (doubling strategy).
 - When all items are deleted, internal positions reset to offset 0, reusing the buffer without reallocation.
 - Items are deleted by marking them in per-item metadata; the iterator skips deleted items automatically.
+- Deleted items are reclaimed by defragmentation once aligned deleted bytes exceed a configurable GC threshold (default 64 KiB, adjustable with `ANB_slab_set_gc_threshold_bytes`). The setter itself does not compact; the next successful pop does.
 - Popping while iterating is safe. Pushing while iterating is undefined behavior (realloc may invalidate pointers).
 - Allocation failures abort via `abort()`.
 
