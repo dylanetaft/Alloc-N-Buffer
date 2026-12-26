@@ -37,7 +37,7 @@ All pushed data is padded to `max_align_t` alignment (typically 16 bytes on 64-b
 
 Use `ALIGN_UP(x) = ((x + _Alignof(max_align_t) - 1) & ~(_Alignof(max_align_t) - 1))` to compute aligned sizes from original data lengths if needed.
 
-Internally, a parallel `uint8_t *metadata` array tracks per-item state. The low nibble (`& 0x0F`) stores the padding offset added to each item. The high nibble (`& 0xF0`) stores flags (e.g., deleted). This shares `index_write`/`index_cap` with the main `size_t *index`.
+Internally, a single `ANB_SlabMeta[]` array tracks each slot's data offset, original item length, live/tombstone flag, and live-list `prev`/`next` indices. The queue maintains `head`/`tail` for the live list. Aligned lengths are derived from the original lengths when needed.
 
 ### API at a glance
 
@@ -50,25 +50,26 @@ Internally, a parallel `uint8_t *metadata` array tracks per-item state. The low 
 | `ANB_slab_size(q)` | Total bytes written (includes padding and deleted items) |
 | `ANB_slab_deleted_size(q)` | Aligned bytes of popped items since the last defrag/reset; live = `size() - deleted_size()` |
 | `ANB_slab_item_count(q)` | Number of non-deleted items |
-| `ANB_slab_peek_item_iter(q, &iter, &sz)` | O(1) per-step item iterator, skips deleted items, returns NULL when done; `sz` receives original data_len |
-| `ANB_slab_pop_item(q, &iter)` | Mark current iterator item as deleted (does not advance the iterator; the next peek skips deleted items). Pass NULL to pop first non-deleted item. Returns 0 on success, -1 on failure |
+| `ANB_slab_peek_item_iter(q, &iter, &sz)` | Iterate in FIFO order, skipping deleted items; `sz` receives original data_len. Live-list fast path with physical fallback |
+| `ANB_slab_pop_item(q, &iter)` | Mark current iterator item as deleted. Ordinary pops leave other iterators valid; defrag/reset bumps the generation. Pass NULL to pop first non-deleted item. Returns 0 on success, -1 on failure |
+| `ANB_slab_iter_invalid(q, &iter)` | Return 1 if the iterator generation differs from the queue generation, 0 otherwise; this does not check item liveness |
 
 ### Iterator usage
 
-Use `ANB_SlabIter_t` (zero-initialize) to iterate items. The iterator tracks current (`_idx`/`_off`) and next (`_n_idx`/`_n_off`) positions internally.
+Use `ANB_SlabIter_t` (zero-initialize) to iterate items. The iterator tracks a metadata index, state, and generation internally; offsets are derived from metadata.
 
-- **Popping while iterating is safe.** Deleted items are skipped automatically by the next `peek_item_iter`. `pop_item` does not advance the iterator: it remains on the deleted item, so `ANB_slab_item_valid` is 0 and `ANB_slab_peek_item` is NULL until the next peek. A pop may trigger defragmentation once aligned deleted bytes exceed the configured GC threshold (64 KiB by default, adjustable with `ANB_slab_set_gc_threshold_bytes`; allocating compaction: live items copied in order into a fresh same-capacity buffer, free space at the tail, old buffer freed); the iterator passed to that pop is repaired so the next peek continues with the next live item. Other saved iterators go stale (version bump) and continued peeks return NULL. Data pointers must not be used across a pop that defragments. `ANB_slab_deleted_size(q)` reports deleted aligned bytes since the last defrag/reset.
-- **Pushing while iterating is safe for the iterator state** (offsets survive realloc growth), but any data pointer previously returned by peek may be invalidated by a push that grows the buffer.
-- When all items are deleted, `write_pos` and `index_write` reset to 0 for buffer reuse. A subsequent `peek_item_iter` call returns NULL.
+- **Popping while iterating is safe.** Ordinary pops do not bump the generation. `pop_item` leaves the passed iterator on the deleted item, so `ANB_slab_item_valid` is 0 and `ANB_slab_peek_item` is NULL until the next `peek_item_iter`; other saved iterators remain usable and skip tombstones. A pop may trigger defragmentation once aligned deleted bytes exceed the configured GC threshold (64 KiB by default, adjustable with `ANB_slab_set_gc_threshold_bytes`): live items are copied in order into a fresh same-capacity buffer, free space is at the tail, and the old buffers are freed. The iterator passed to that pop is repaired so the next peek continues with the next live item. Other saved non-fresh iterators go stale (version bump) and continued peeks return NULL; fresh iterators can be reused to restart. Data pointers must not be used across a pop that defragments. `ANB_slab_deleted_size(q)` reports deleted aligned bytes since the last defrag/reset.
+- **Pushing while iterating is safe for the iterator state** (metadata indices remain valid across realloc growth), but any data pointer previously returned by peek may be invalidated by a push that grows the buffer.
+- When all items are deleted, the logical write position and physical slot count reset to 0 for buffer reuse. A subsequent `peek_item_iter` call returns NULL.
 - The iterator can be saved and reused as a read cursor for queue-like consumption patterns.
 
 ### Performance notes
 
-Data is stored in a contiguous buffer with a contiguous `size_t[]` index, so cache locality is excellent compared to a linked list. No per-item heap allocations.
+Data and metadata are stored in contiguous arrays, so cache locality is excellent compared to a linked list. No per-item heap allocations. Live-list links provide a fast iteration path, while tombstoned cursors use a physical-scan fallback for correctness.
 
-- `peek_item_iter`: O(1) per non-deleted item
-- `pop_item` with iter: O(1)
-- `pop_item` with NULL: O(n) in the worst case (scans for first non-deleted item)
+- `peek_item_iter`: O(1) fast path for a live cursor with a valid next link; a tombstoned cursor may scan forward (O(n) worst case)
+- `pop_item` with iter: O(1) for an ordinary pop; defragmentation is O(n)
+- `pop_item` with NULL: O(1) for an ordinary pop using `head`; defragmentation is O(n)
 
 ## ANB_Blob
 
@@ -99,7 +100,7 @@ Data is stored in a contiguous buffer with a contiguous `size_t[]` index, so cac
 
 - **Prefix**: `ANB_slab_` for Slab functions, `ANB_blob_` for Blob functions
 - **Internal macros**: `ANB_S_` prefix (Slab internals)
-- **Error handling**: `abort()` on precondition violations (NULL pointers, zero initial sizes, zero GC threshold, overflow). `pop_item` returns -1 on failure (empty, already deleted).
+- **Error handling**: `abort()` on precondition violations (NULL pointers, zero initial sizes, zero GC threshold, overflow, push from the slab's own data allocation). `pop_item` returns -1 on failure (empty, already deleted).
 - **Doxygen**: All public API functions and types have Doxygen comments with `@file`, `@defgroup`, `@ingroup`, `@brief`, `@param`, `@return`, `@note`, `@warning`.
 - **Types**: Opaque types use `typedef struct ANB_Xxx ANB_Xxx_t;` pattern.
 - **NULL safety**: Destroy functions are NULL-safe. All other functions assert non-NULL.

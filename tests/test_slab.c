@@ -632,9 +632,8 @@ void test_defrag_stale_iterator_returns_null(void) {
     ANB_Slab_t *q = ANB_slab_create(4096);
     TEST_ASSERT_NOT_NULL(q);
 
-    /* Zero-length first item: a cursor left on it has _idx == 0 and
-     * _n_off == 0, which must not be mistaken for a fresh iterator after
-     * a defrag bumps the version. */
+    /* Zero-length first item: a cursor left on it must not be mistaken for
+     * a fresh iterator after a defrag bumps the version. */
     ANB_slab_push_item(q, (const uint8_t *)"", 0);
     for (size_t i = 0; i < N; i++) {
         _make_item(buf, i, LEN);
@@ -873,6 +872,299 @@ void test_set_gc_threshold_late(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* 21. Ordinary pops preserve other saved iterators                   */
+/* ------------------------------------------------------------------ */
+void test_ordinary_pops_keep_saved_iterators(void) {
+    const char *items[] = {"zero", "one", "two", "three", "four"};
+    const size_t count = sizeof(items) / sizeof(items[0]);
+    ANB_Slab_t *q = ANB_slab_create(256);
+    TEST_ASSERT_NOT_NULL(q);
+
+    for (size_t i = 0; i < count; ++i) {
+        ANB_slab_push_item(q, (const uint8_t *)items[i], strlen(items[i]) + 1);
+    }
+
+    ANB_SlabIter_t first = {0};
+    ANB_SlabIter_t second = {0};
+    ANB_SlabIter_t third = {0};
+    size_t sz;
+
+    TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &first, &sz));
+    TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &second, &sz));
+    TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &second, &sz));
+    TEST_ASSERT_EQUAL_STRING("one", (const char *)ANB_slab_peek_item(q, &second, NULL));
+    TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &third, &sz));
+    TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &third, &sz));
+
+    /* Delete slot 1 through second. first remains valid; third is sitting
+     * on the deleted slot and cannot pop it a second time. */
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &second));
+    TEST_ASSERT_EQUAL_INT(1, ANB_slab_item_valid(q, &first));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_item_valid(q, &third));
+    TEST_ASSERT_EQUAL_INT(-1, ANB_slab_pop_item(q, &third));
+
+    uint8_t *data = ANB_slab_peek_item_iter(q, &first, &sz);
+    TEST_ASSERT_NOT_NULL(data);
+    TEST_ASSERT_EQUAL_STRING("two", (const char *)data);
+    data = ANB_slab_peek_item_iter(q, &second, &sz);
+    TEST_ASSERT_NOT_NULL(data);
+    TEST_ASSERT_EQUAL_STRING("two", (const char *)data);
+
+    /* Delete slot 2 through first. second must skip it on its next peek. */
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &first));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_item_valid(q, &second));
+    data = ANB_slab_peek_item_iter(q, &second, &sz);
+    TEST_ASSERT_NOT_NULL(data);
+    TEST_ASSERT_EQUAL_STRING("three", (const char *)data);
+
+    const char *expected[] = {"zero", "three", "four"};
+    ANB_SlabIter_t fresh = {0};
+    size_t seen = 0;
+    while ((data = ANB_slab_peek_item_iter(q, &fresh, &sz)) != NULL) {
+        TEST_ASSERT_TRUE(seen < 3);
+        TEST_ASSERT_EQUAL_STRING(expected[seen], (const char *)data);
+        ++seen;
+    }
+    TEST_ASSERT_EQUAL_size_t(3, seen);
+
+    ANB_slab_destroy(q);
+}
+
+/* ------------------------------------------------------------------ */
+/* 22. Push after an iterator reaches the end                         */
+/* ------------------------------------------------------------------ */
+void test_push_after_iterator_end(void) {
+    ANB_Slab_t *q = ANB_slab_create(64);
+    TEST_ASSERT_NOT_NULL(q);
+    ANB_slab_push_item(q, (const uint8_t *)"a", 2);
+    ANB_slab_push_item(q, (const uint8_t *)"b", 2);
+
+    ANB_SlabIter_t end = {0};
+    ANB_SlabIter_t tail = {0};
+    size_t sz;
+    TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &end, &sz));
+    TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &end, &sz));
+    TEST_ASSERT_NULL(ANB_slab_peek_item_iter(q, &end, &sz));
+
+    TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &tail, &sz));
+    TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &tail, &sz));
+
+    ANB_slab_push_item(q, (const uint8_t *)"c", 2);
+    uint8_t *data = ANB_slab_peek_item_iter(q, &end, &sz);
+    TEST_ASSERT_NOT_NULL(data);
+    TEST_ASSERT_EQUAL_STRING("c", (const char *)data);
+    data = ANB_slab_peek_item_iter(q, &tail, &sz);
+    TEST_ASSERT_NOT_NULL(data);
+    TEST_ASSERT_EQUAL_STRING("c", (const char *)data);
+    TEST_ASSERT_NULL(ANB_slab_peek_item_iter(q, &end, &sz));
+    TEST_ASSERT_NULL(ANB_slab_peek_item_iter(q, &tail, &sz));
+
+    ANB_slab_destroy(q);
+}
+
+/* ------------------------------------------------------------------ */
+/* 23. Defrag heals only the passed iterator                          */
+/* ------------------------------------------------------------------ */
+void test_defrag_heals_only_passed_iterator(void) {
+    ANB_Slab_t *q = ANB_slab_create(256);
+    TEST_ASSERT_NOT_NULL(q);
+    size_t unit = ALIGN_UP(1);
+    ANB_slab_set_gc_threshold_bytes(q, unit);
+
+    ANB_slab_push_item(q, (const uint8_t *)"a", 1);
+    ANB_slab_push_item(q, (const uint8_t *)"b", 1);
+    ANB_slab_push_item(q, (const uint8_t *)"c", 1);
+    ANB_slab_push_item(q, (const uint8_t *)"d", 1);
+
+    ANB_SlabIter_t popper = {0};
+    ANB_SlabIter_t saved = {0};
+    size_t sz;
+    TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &popper, &sz));
+    TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &saved, &sz));
+
+    /* The first pop is exactly at the threshold and does not defrag. */
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &popper));
+    TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &saved, &sz));
+    TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &popper, &sz));
+
+    /* The second pop crosses the threshold and compacts b out of the queue. */
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &popper));
+    TEST_ASSERT_NULL(ANB_slab_peek_item_iter(q, &saved, &sz));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_item_valid(q, &saved));
+    TEST_ASSERT_NULL(ANB_slab_peek_item(q, &popper, &sz));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_item_valid(q, &popper));
+
+    uint8_t *data = ANB_slab_peek_item_iter(q, &popper, &sz);
+    TEST_ASSERT_NOT_NULL(data);
+    TEST_ASSERT_EQUAL_INT('c', data[0]);
+    data = ANB_slab_peek_item_iter(q, &popper, &sz);
+    TEST_ASSERT_NOT_NULL(data);
+    TEST_ASSERT_EQUAL_INT('d', data[0]);
+    TEST_ASSERT_NULL(ANB_slab_peek_item_iter(q, &popper, &sz));
+    TEST_ASSERT_EQUAL_size_t(2 * unit, ANB_slab_size(q));
+    TEST_ASSERT_EQUAL_size_t(0, ANB_slab_deleted_size(q));
+
+    ANB_slab_destroy(q);
+}
+
+/* ------------------------------------------------------------------ */
+/* 24. Final-pop reset invalidates a saved iterator                   */
+/* ------------------------------------------------------------------ */
+void test_final_pop_reset_invalidates_saved_iterator(void) {
+    ANB_Slab_t *q = ANB_slab_create(64);
+    TEST_ASSERT_NOT_NULL(q);
+    ANB_slab_push_item(q, (const uint8_t *)"old", 4);
+
+    ANB_SlabIter_t saved = {0};
+    size_t sz;
+    TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &saved, &sz));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &saved));
+
+    ANB_slab_push_item(q, (const uint8_t *)"new", 4);
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_item_valid(q, &saved));
+    TEST_ASSERT_NULL(ANB_slab_peek_item_iter(q, &saved, &sz));
+
+    ANB_SlabIter_t fresh = {0};
+    uint8_t *data = ANB_slab_peek_item_iter(q, &fresh, &sz);
+    TEST_ASSERT_NOT_NULL(data);
+    TEST_ASSERT_EQUAL_STRING("new", (const char *)data);
+
+    ANB_slab_destroy(q);
+}
+
+/* ------------------------------------------------------------------ */
+/* 25. Zero-length items and metadata growth                          */
+/* ------------------------------------------------------------------ */
+void test_zero_length_items_and_metadata_growth(void) {
+    enum { N = 70 };
+    ANB_Slab_t *q = ANB_slab_create(1);
+    TEST_ASSERT_NOT_NULL(q);
+
+    for (size_t i = 0; i < N; ++i) {
+        if (i & 1) {
+            ANB_slab_push_item(q, (const uint8_t *)"x", 1);
+        } else {
+            ANB_slab_push_item(q, (const uint8_t *)"", 0);
+        }
+    }
+    TEST_ASSERT_EQUAL_size_t(N, ANB_slab_item_count(q));
+
+    ANB_SlabIter_t iter = {0};
+    size_t sz;
+    size_t seen = 0;
+    uint8_t *data;
+    while ((data = ANB_slab_peek_item_iter(q, &iter, &sz)) != NULL) {
+        TEST_ASSERT_TRUE(seen < N);
+        if (seen & 1) {
+            TEST_ASSERT_EQUAL_size_t(1, sz);
+            TEST_ASSERT_EQUAL_INT('x', data[0]);
+        } else {
+            TEST_ASSERT_EQUAL_size_t(0, sz);
+        }
+        ++seen;
+    }
+    TEST_ASSERT_EQUAL_size_t(N, seen);
+
+    for (size_t i = 0; i < N; ++i) {
+        TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, NULL));
+    }
+    TEST_ASSERT_EQUAL_size_t(0, ANB_slab_item_count(q));
+    TEST_ASSERT_EQUAL_size_t(0, ANB_slab_size(q));
+    TEST_ASSERT_EQUAL_size_t(0, ANB_slab_deleted_size(q));
+
+    ANB_slab_destroy(q);
+}
+
+/* ------------------------------------------------------------------ */
+/* 26. Fresh-origin pop iterator remains restartable                  */
+/* ------------------------------------------------------------------ */
+void test_fresh_origin_pop_restarts_after_reset(void) {
+    ANB_Slab_t *q = ANB_slab_create(64);
+    TEST_ASSERT_NOT_NULL(q);
+    ANB_slab_push_item(q, (const uint8_t *)"a", 2);
+    ANB_slab_push_item(q, (const uint8_t *)"b", 2);
+
+    ANB_SlabIter_t iter = {0};
+    TEST_ASSERT_EQUAL_INT(1, ANB_slab_item_valid(q, &iter));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &iter));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_item_valid(q, &iter));
+
+    /* The second pop empties and resets the queue. */
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, NULL));
+    ANB_slab_push_item(q, (const uint8_t *)"c", 2);
+
+    size_t sz;
+    uint8_t *data = ANB_slab_peek_item_iter(q, &iter, &sz);
+    TEST_ASSERT_NOT_NULL(data);
+    TEST_ASSERT_EQUAL_STRING("c", (const char *)data);
+
+    ANB_slab_destroy(q);
+}
+
+/* ------------------------------------------------------------------ */
+/* 27. Pending defrag cursor handles a deleted resume target          */
+/* ------------------------------------------------------------------ */
+void test_pending_iterator_handles_deleted_target(void) {
+    ANB_Slab_t *q = ANB_slab_create(256);
+    TEST_ASSERT_NOT_NULL(q);
+    ANB_slab_set_gc_threshold_bytes(q, 1);
+
+    ANB_slab_push_item(q, (const uint8_t *)"a", 1);
+    ANB_slab_push_item(q, (const uint8_t *)"b", 1);
+    ANB_slab_push_item(q, (const uint8_t *)"c", 1);
+
+    ANB_SlabIter_t iter = {0};
+    size_t sz;
+    TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &iter, &sz));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &iter));
+
+    /* Prevent a second defrag, then delete the pending target b. */
+    ANB_slab_set_gc_threshold_bytes(q, SIZE_MAX);
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, NULL));
+
+    uint8_t *data = ANB_slab_peek_item_iter(q, &iter, &sz);
+    TEST_ASSERT_NOT_NULL(data);
+    TEST_ASSERT_EQUAL_INT('c', data[0]);
+    TEST_ASSERT_EQUAL_size_t(1, sz);
+
+    ANB_slab_destroy(q);
+}
+
+/* ------------------------------------------------------------------ */
+/* 28. Iterator generation-invalid query                              */
+/* ------------------------------------------------------------------ */
+void test_iter_invalid(void) {
+    ANB_Slab_t *q = ANB_slab_create(64);
+    TEST_ASSERT_NOT_NULL(q);
+    ANB_slab_push_item(q, (const uint8_t *)"a", 2);
+    ANB_slab_push_item(q, (const uint8_t *)"b", 2);
+
+    ANB_SlabIter_t iter = {0};
+    size_t sz;
+    TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &iter, &sz));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q, &iter));
+    TEST_ASSERT_EQUAL_INT(1, ANB_slab_item_valid(q, &iter));
+
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &iter));
+    /* The item is deleted, but the iterator generation is unchanged. */
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q, &iter));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_item_valid(q, &iter));
+
+    TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &iter, &sz));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q, &iter));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, NULL));
+    TEST_ASSERT_EQUAL_INT(1, ANB_slab_iter_invalid(q, &iter));
+
+    ANB_slab_push_item(q, (const uint8_t *)"c", 2);
+    ANB_SlabIter_t fresh = {0};
+    TEST_ASSERT_EQUAL_INT(1, ANB_slab_iter_invalid(q, &fresh));
+    TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &fresh, &sz));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q, &fresh));
+
+    ANB_slab_destroy(q);
+}
+
+/* ------------------------------------------------------------------ */
 /* Blob test declarations                                             */
 /* ------------------------------------------------------------------ */
 void test_create_destroy(void);
@@ -912,6 +1204,14 @@ int main(void) {
     RUN_TEST(test_pop_then_peek_skips_tombstone);
     RUN_TEST(test_set_gc_threshold_early);
     RUN_TEST(test_set_gc_threshold_late);
+    RUN_TEST(test_ordinary_pops_keep_saved_iterators);
+    RUN_TEST(test_push_after_iterator_end);
+    RUN_TEST(test_defrag_heals_only_passed_iterator);
+    RUN_TEST(test_final_pop_reset_invalidates_saved_iterator);
+    RUN_TEST(test_zero_length_items_and_metadata_growth);
+    RUN_TEST(test_fresh_origin_pop_restarts_after_reset);
+    RUN_TEST(test_pending_iterator_handles_deleted_target);
+    RUN_TEST(test_iter_invalid);
     RUN_TEST(test_create_destroy);
     RUN_TEST(test_data_usable);
     RUN_TEST(test_alloc_explicit);

@@ -8,7 +8,8 @@ A C library providing two buffer types:
 
 `ANB_Slab` is a growable, contiguous byte buffer with internal tracking of each push as indexed offsets to the item data.
 It supports pushing arbitrary byte arrays, and iterating/deleting them. The internal buffer grows as needed,
-and when all items are deleted, it resets to offset 0 for reuse.
+and when all items are deleted, it resets to offset 0 for reuse. Per-item metadata stores data offsets,
+original lengths, tombstone state, and live-list links.
 
 All data is stored with `max_align_t` alignment padding, so structs can be pushed and read back without alignment concerns.
 You can also store structs as headers next to variable-length binary data within a single item.
@@ -90,11 +91,13 @@ As bytes are aligned, you may directly cast the returned pointer to a struct typ
 
 ## Key behaviors
 
-- Buffer and item index grow automatically (doubling strategy).
+- Buffer and metadata storage grow automatically (doubling strategy).
+- Pushing from slab-owned memory aborts. Copy the bytes out first if a duplicate is needed; a growing push may reallocate the buffer.
 - When all items are deleted, internal positions reset to offset 0, reusing the buffer without reallocation.
-- Items are deleted by marking them in per-item metadata; the iterator skips deleted items automatically.
-- Deleted items are reclaimed by defragmentation once aligned deleted bytes exceed a configurable GC threshold (default 64 KiB, adjustable with `ANB_slab_set_gc_threshold_bytes`). The setter itself does not compact; the next successful pop does.
-- Popping while iterating is safe. Pushing while iterating is undefined behavior (realloc may invalidate pointers).
+- Items are deleted by marking them in per-item metadata; the iterator skips deleted items automatically. Ordinary pops do not invalidate other saved iterators.
+- `ANB_slab_iter_invalid` reports only whether the iterator generation differs from the queue generation; `ANB_slab_item_valid` checks the current item instead.
+- Deleted items are reclaimed by defragmentation once aligned deleted bytes exceed a configurable GC threshold (default 64 KiB, adjustable with `ANB_slab_set_gc_threshold_bytes`). The setter itself does not compact; the next successful pop does. Defragmentation/reset bumps the iterator generation; only the iterator passed to a defragmenting pop is repaired. Fresh (zero-initialized) iterators can be reused to restart.
+- Popping and pushing while iterating are safe for iterator state. Data pointers returned by peek may be invalidated by a push that grows the buffer or by defragmentation.
 - Allocation failures abort via `abort()`.
 
 ---
