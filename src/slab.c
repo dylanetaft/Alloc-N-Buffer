@@ -40,46 +40,53 @@ static int slab_live_(const ANB_Slab_t *queue, size_t idx) {
            !(queue->meta[idx].flags & ANB_S_FLAG_DELETED);
 }
 
-/* Mark iter at the physical end and stamp the current generation. */
-static void slab_set_end_(ANB_Slab_t *queue, ANB_SlabIter_t *iter) {
-    iter->_idx = queue->slot_write;
-    iter->_state = ANB_SLAB_ITER_END;
+/* Put the cursor in unpositioned (fresh-equivalent) state at the current
+ * generation: the next advancing peek starts at the first live item. */
+static void slab_set_fresh_(ANB_Slab_t *queue, ANB_SlabIter_t *iter) {
+    iter->_pos = 0;
     iter->_version = queue->version;
 }
 
-/* Mark iter current at idx, stamp generation, and return the item pointer. */
-static uint8_t *slab_set_current_(ANB_Slab_t *queue, ANB_SlabIter_t *iter,
-                              size_t idx, size_t *out_size) {
-    iter->_idx = idx;
-    iter->_state = ANB_SLAB_ITER_CURRENT;
+/* Mark the cursor as having just returned item idx (resume at idx + 1),
+ * stamp the generation, and return the item pointer. */
+static uint8_t *slab_set_item_(ANB_Slab_t *queue, ANB_SlabIter_t *iter,
+                               size_t idx, size_t *out_size) {
+    iter->_pos = idx + 1;
     iter->_version = queue->version;
     if (out_size) *out_size = queue->meta[idx].data_len;
     return queue->data + queue->meta[idx].offset;
 }
 
-/* Return the first live slot at or after start, or mark the iterator END. */
+/* Return the first live slot at or after start, else park the cursor at the
+ * physical end (resume position == slot_write) and return NULL. A later push
+ * reanimates the parked cursor because scanning continues from the resume
+ * position. */
 static uint8_t *slab_scan_(ANB_Slab_t *queue, ANB_SlabIter_t *iter,
                            size_t start, size_t *out_size) {
+    if (start > queue->slot_write) start = queue->slot_write;
     for (size_t idx = start; idx < queue->slot_write; ++idx) {
         if (slab_live_(queue, idx)) {
-            return slab_set_current_(queue, iter, idx, out_size);
+            return slab_set_item_(queue, iter, idx, out_size);
         }
     }
 
-    slab_set_end_(queue, iter);
+    iter->_pos = queue->slot_write;
+    iter->_version = queue->version;
     return NULL;
 }
 
-/* Get the live metadata index for a CURRENT or FRESH iterator. */
-static int slab_iter_index_(const ANB_Slab_t *queue, const ANB_SlabIter_t *iter,
-                            size_t *idx) {
-    if (iter->_version != queue->version) return 0;
-    if (iter->_state != ANB_SLAB_ITER_CURRENT &&
-        iter->_state != ANB_SLAB_ITER_FRESH) return 0;
-    if (!slab_live_(queue, iter->_idx)) return 0;
-
-    *idx = iter->_idx;
-    return 1;
+/* Initialize a fresh (unpositioned) cursor: adopt the current generation
+ * and commit onto the first live item, exactly like the first advancing
+ * peek. Returns the delivered item, or NULL when the queue holds none.
+ * peek_item and peek_item_iter share this so both views agree on which
+ * item a fresh cursor delivers. */
+static uint8_t *slab_iter_init_(ANB_Slab_t *queue, ANB_SlabIter_t *iter,
+                                size_t *out_size) {
+    iter->_version = queue->version;
+    if (slab_live_(queue, queue->head)) {
+        return slab_set_item_(queue, iter, queue->head, out_size);
+    }
+    return slab_scan_(queue, iter, 0, out_size);
 }
 
 /* Return the first live slot, using head then a defensive scan. */
@@ -92,6 +99,43 @@ static size_t slab_first_live_(const ANB_Slab_t *queue) {
         if (slab_live_(queue, idx)) return idx;
     }
     return ANB_S_NIL;
+}
+
+/* Resolve the cursor's current item for the sensor and pop APIs. An
+ * unpositioned (fresh) cursor faces the front of the queue: its effective
+ * current item is the first live slot, resolved WITHOUT mutating the cursor
+ * (peek_item handles fresh cursors through slab_iter_init_ instead, which
+ * commits like the first advancing peek). A positioned cursor's current is
+ * the live slot before its resume position. Returns 0 when there is no
+ * current item (empty queue, or tombstoned/parked on a dead slot); ABORTS
+ * when the cursor is positioned on a stale generation (precondition
+ * violation, see decisions.md D1). */
+static int slab_anchor_(const ANB_Slab_t *queue, const ANB_SlabIter_t *iter,
+                        size_t *idx) {
+    if (iter->_pos == 0) {
+        size_t first = slab_first_live_(queue);
+        if (first == ANB_S_NIL) return 0;
+        *idx = first;
+        return 1;
+    }
+
+    if (iter->_version != queue->version) abort();
+    size_t anchor = iter->_pos - 1;
+    if (!slab_live_(queue, anchor)) return 0;
+
+    *idx = anchor;
+    return 1;
+}
+
+/* Resolve the cursor's current item for pop APIs: aborts unless the cursor
+ * resolves to a live item of the current generation (decisions.md D1/D2).
+ * A fresh cursor on a non-empty queue pops the head and, via the rewind
+ * rule's NIL case, lands back fresh. */
+static size_t slab_current_(const ANB_Slab_t *queue,
+                            const ANB_SlabIter_t *iter) {
+    size_t idx;
+    if (!slab_anchor_(queue, iter, &idx)) abort();
+    return idx;
 }
 
 /* Grow the metadata array to hold at least needed slots. */
@@ -239,76 +283,39 @@ uint8_t *ANB_slab_peek_item_iter(ANB_Slab_t *queue, ANB_SlabIter_t *iter,
     if (!queue) abort();
     if (!iter) abort();
 
-    if (iter->_state == ANB_SLAB_ITER_FRESH) {
-        iter->_version = queue->version;
-        iter->_idx = 0;
-        if (queue->slot_write == 0) return NULL;
-
-        if (slab_live_(queue, queue->head)) {
-            return slab_set_current_(queue, iter, queue->head, out_size);
-        }
-        return slab_scan_(queue, iter, 0, out_size);
+    /* Unpositioned (fresh) cursors are exempt from the generation gate:
+     * the shared initializer adopts the current generation and commits
+     * onto the first live item. */
+    if (iter->_pos == 0) {
+        return slab_iter_init_(queue, iter, out_size);
     }
 
-    if (iter->_version != queue->version) return NULL;
+    if (iter->_version != queue->version) abort(); /* stale: restart via
+                                                    * ANB_slab_iter_invalid */
 
-    switch (iter->_state) {
-    case ANB_SLAB_ITER_CURRENT: {
-        size_t idx = iter->_idx;
-        if (idx >= queue->slot_write) {
-            slab_set_end_(queue, iter);
-            return NULL;
+    size_t anchor = iter->_pos - 1;
+    if (slab_live_(queue, anchor)) {
+        /* Fast path: the live list's next link is the first live slot after
+         * the anchor by invariant. */
+        size_t next = queue->meta[anchor].next;
+        if (next != ANB_S_NIL && next > anchor && next < queue->slot_write &&
+            slab_live_(queue, next)) {
+            return slab_set_item_(queue, iter, next, out_size);
         }
-        if (!slab_live_(queue, idx)) {
-            return slab_scan_(queue, iter, idx + 1, out_size);
-        }
+        return slab_scan_(queue, iter, anchor + 1, out_size);
+    }
 
-        size_t next = queue->meta[idx].next;
-        if (next != ANB_S_NIL && next > idx && slab_live_(queue, next)) {
-            return slab_set_current_(queue, iter, next, out_size);
-        }
-
-        /* The link may be stale after another cursor popped the target.
-         * Physical scanning is the correctness fallback. */
-        return slab_scan_(queue, iter, idx + 1, out_size);
-    }
-    case ANB_SLAB_ITER_DELETED: {
-        size_t idx = iter->_idx;
-        if (idx >= queue->slot_write) {
-            slab_set_end_(queue, iter);
-            return NULL;
-        }
-        return slab_scan_(queue, iter, idx + 1, out_size);
-    }
-    case ANB_SLAB_ITER_PENDING: {
-        size_t idx = iter->_idx;
-        if (slab_live_(queue, idx)) {
-            return slab_set_current_(queue, iter, idx, out_size);
-        }
-        if (idx < queue->slot_write) {
-            return slab_scan_(queue, iter, idx + 1, out_size);
-        }
-        slab_set_end_(queue, iter);
-        return NULL;
-    }
-    case ANB_SLAB_ITER_END: {
-        size_t idx = iter->_idx;
-        if (idx < queue->slot_write) {
-            /* A push may have appended items since this iterator reached
-             * the end without changing the generation. */
-            return slab_scan_(queue, iter, idx, out_size);
-        }
-        slab_set_end_(queue, iter);
-        return NULL;
-    }
-    default:
-        return NULL;
-    }
+    /* Case A: another cursor deleted the anchor item; the resume position
+     * is untouched and scanning forward heals the cursor. */
+    return slab_scan_(queue, iter, iter->_pos, out_size);
 }
 
-/* Compact live items, rebuild metadata links, and heal the passed iterator. */
+/* Compact live items, rebuild metadata links, and heal the popping cursor:
+ * park it on the (remapped) live predecessor of the popped item, or make it
+ * unpositioned when the popped item was the first live item. Other cursors
+ * go stale via the version bump (decisions.md D2/D5). */
 static void slab_defrag_(ANB_Slab_t *queue, ANB_SlabIter_t *iter,
-                         size_t next_old_idx) {
+                         size_t heal_old_idx) {
     uint8_t *new_data = (uint8_t *)malloc(queue->size);
     if (!new_data) abort();
     if (queue->slot_cap > SIZE_MAX / sizeof(ANB_S_SlabMeta)) abort();
@@ -316,18 +323,16 @@ static void slab_defrag_(ANB_Slab_t *queue, ANB_SlabIter_t *iter,
         queue->slot_cap * sizeof(*new_meta));
     if (!new_meta) abort();
 
-    size_t next_new_idx = ANB_S_NIL;
+    size_t heal_new_idx = ANB_S_NIL;
     size_t write_idx = 0;
     size_t write_off = 0;
 
     for (size_t read_idx = 0; read_idx < queue->slot_write; ++read_idx) {
         if (!slab_live_(queue, read_idx)) continue;
 
-        size_t aligned = ANB_S_ALIGN_UP(queue->meta[read_idx].data_len);
-        if (next_old_idx != ANB_S_NIL && read_idx == next_old_idx) {
-            next_new_idx = write_idx;
-        }
+        if (read_idx == heal_old_idx) heal_new_idx = write_idx;
 
+        size_t aligned = ANB_S_ALIGN_UP(queue->meta[read_idx].data_len);
         if (aligned) {
             memcpy(new_data + write_off, queue->data + queue->meta[read_idx].offset,
                    aligned);
@@ -357,27 +362,41 @@ static void slab_defrag_(ANB_Slab_t *queue, ANB_SlabIter_t *iter,
     queue->version++;
 
     if (iter) {
-        iter->_version = queue->version;
-        if (next_new_idx != ANB_S_NIL) {
-            iter->_idx = next_new_idx;
-            iter->_state = ANB_SLAB_ITER_PENDING;
+        if (heal_old_idx == ANB_S_NIL) {
+            /* The popped item was the first live item: the predecessor is
+             * "before the head", which is the unpositioned state. */
+            slab_set_fresh_(queue, iter);
         } else {
-            iter->_idx = queue->slot_write;
-            iter->_state = ANB_SLAB_ITER_END;
+            /* heal_old_idx was live when captured, so it survived compaction
+             * and its remapped slot is found above. */
+            iter->_pos = heal_new_idx + 1;
+            iter->_version = queue->version;
         }
     }
 }
 
 int ANB_slab_pop_item(ANB_Slab_t *queue, ANB_SlabIter_t *iter) {
     if (!queue) abort();
-    if (queue->count == 0) return -1;
+
+    /* Empty queue: the only recoverable pop failure. Reset the cursor so a
+     * long-lived queue loop can continue; emptiness outranks staleness
+     * because there is no live item to misuse (decisions.md D3). */
+    if (queue->count == 0) {
+        if (iter) {
+            iter->_pos = 0;
+            iter->_version = 0;
+        }
+        return -1;
+    }
 
     size_t idx;
     if (iter) {
-        if (!slab_iter_index_(queue, iter, &idx)) return -1;
+        /* Aborts unless the cursor resolves to a live item: positioned-live,
+         * or fresh and facing the head of a non-empty queue. */
+        idx = slab_current_(queue, iter);
     } else {
         idx = slab_first_live_(queue);
-        if (idx == ANB_S_NIL) return -1;
+        if (idx == ANB_S_NIL) return -1; /* defensive; count > 0 says no */
     }
 
     size_t prev = queue->meta[idx].prev;
@@ -410,20 +429,19 @@ int ANB_slab_pop_item(ANB_Slab_t *queue, ANB_SlabIter_t *iter) {
         queue->head = ANB_S_NIL;
         queue->tail = ANB_S_NIL;
         queue->version++;
-        /* Leave a passed iterator untouched. A fresh iterator can restart;
-         * a previously current iterator becomes stale via the version. */
+        /* The drain-reset heal is the rewind rule's NIL case: the popping
+         * cursor restarts with the queue. */
+        if (iter) slab_set_fresh_(queue, iter);
         return 0;
     }
 
     if (queue->deleted_bytes > queue->gc_threshold_bytes) {
-        slab_defrag_(queue, iter, next);
+        slab_defrag_(queue, iter, prev);
     } else if (iter) {
-        iter->_idx = idx;
-        /* A fresh-origin iterator stays FRESH so a later reset can restart
-         * it. Its tombstone still makes item_valid/peek_item fail. */
-        if (iter->_state != ANB_SLAB_ITER_FRESH) {
-            iter->_state = ANB_SLAB_ITER_DELETED;
-        }
+        /* Rewind onto the live predecessor so the next peek continues with
+         * the item that followed the popped one. The predecessor is live, so
+         * the generation is untouched. */
+        iter->_pos = (prev == ANB_S_NIL) ? 0 : prev + 1;
     }
 
     return 0;
@@ -432,14 +450,25 @@ int ANB_slab_pop_item(ANB_Slab_t *queue, ANB_SlabIter_t *iter) {
 int ANB_slab_securepop_item(ANB_Slab_t *queue, ANB_SlabIter_t *iter) {
     if (!queue) abort();
 
+    /* Same gate as pop_item, before any bytes are touched (decisions.md D6):
+     * empty -> -1 + cursor reset; stale/tombstoned -> abort. A fresh cursor
+     * zero-resolves to the head and the pop below re-resolves identically. */
+    if (queue->count == 0) {
+        if (iter) {
+            iter->_pos = 0;
+            iter->_version = 0;
+        }
+        return -1;
+    }
+
     size_t idx;
     uint8_t *ptr;
     if (iter) {
-        if (!slab_iter_index_(queue, iter, &idx)) return -1;
+        idx = slab_current_(queue, iter);
         ptr = queue->data + queue->meta[idx].offset;
     } else {
         idx = slab_first_live_(queue);
-        if (idx == ANB_S_NIL) return -1;
+        if (idx == ANB_S_NIL) return -1; /* defensive; count > 0 says no */
         ptr = queue->data + queue->meta[idx].offset;
     }
 
@@ -447,6 +476,8 @@ int ANB_slab_securepop_item(ANB_Slab_t *queue, ANB_SlabIter_t *iter) {
     size_t len = ANB_S_ALIGN_UP(queue->meta[idx].data_len);
     while (len--) *p++ = 0;
 
+    /* Re-validation below is deterministic; pop performs the rewind heal,
+     * including through a defrag it triggers. */
     return ANB_slab_pop_item(queue, iter);
 }
 
@@ -455,14 +486,16 @@ int ANB_slab_item_valid(ANB_Slab_t *queue, ANB_SlabIter_t *iter) {
     if (!iter) abort();
 
     size_t idx;
-    return slab_iter_index_(queue, iter, &idx) ? 1 : 0;
+    return slab_anchor_(queue, iter, &idx) ? 1 : 0;
 }
 
 int ANB_slab_iter_invalid(ANB_Slab_t *queue, ANB_SlabIter_t *iter) {
     if (!queue) abort();
     if (!iter) abort();
 
-    return iter->_version != queue->version;
+    /* Unpositioned cursors (including zero-initialized) are exempt: they
+     * adopt the generation on next use and never abort. */
+    return iter->_pos != 0 && iter->_version != queue->version;
 }
 
 uint8_t *ANB_slab_peek_item(ANB_Slab_t *queue, ANB_SlabIter_t *iter,
@@ -470,8 +503,15 @@ uint8_t *ANB_slab_peek_item(ANB_Slab_t *queue, ANB_SlabIter_t *iter,
     if (!queue) abort();
     if (!iter) abort();
 
+    /* A fresh cursor initializes the same way peek_item_iter does: the
+     * shared helper commits it onto the head item, which this call then
+     * delivers. Positioned cursors report their current item unchanged. */
+    if (iter->_pos == 0) {
+        return slab_iter_init_(queue, iter, out_size);
+    }
+
     size_t idx;
-    if (!slab_iter_index_(queue, iter, &idx)) return NULL;
+    if (!slab_anchor_(queue, iter, &idx)) return NULL;
     if (out_size) *out_size = queue->meta[idx].data_len;
     return queue->data + queue->meta[idx].offset;
 }

@@ -23,6 +23,7 @@ cmake -B build -DBUILD_FUZZ=ON && cmake --build build --target fuzz_slab
 - **Implementation**: `src/slab.c`, `src/blob.c` -- struct definitions, all functions
 - **Tests**: `tests/test_slab.c`, `tests/test_blob.c` -- Unity framework tests
 - **Fuzzer**: `fuzz/fuzz_slab.c` -- libFuzzer harness
+- **Design record**: `decisions.md` -- rationale for the slab iterator/GC contract; consult before changing iterator or abort semantics
 
 CMake produces both static (`allocnbuffer_static`) and shared (`allocnbuffer_shared`) libraries from a single object library. Source files are collected via `GLOB_RECURSE` on `src/*.c`, so new `.c` files are auto-included.
 
@@ -50,18 +51,20 @@ Internally, a single `ANB_SlabMeta[]` array tracks each slot's data offset, orig
 | `ANB_slab_size(q)` | Total bytes written (includes padding and deleted items) |
 | `ANB_slab_deleted_size(q)` | Aligned bytes of popped items since the last defrag/reset; live = `size() - deleted_size()` |
 | `ANB_slab_item_count(q)` | Number of non-deleted items |
-| `ANB_slab_peek_item_iter(q, &iter, &sz)` | Iterate in FIFO order, skipping deleted items; `sz` receives original data_len. Live-list fast path with physical fallback |
-| `ANB_slab_pop_item(q, &iter)` | Mark current iterator item as deleted. Ordinary pops leave other iterators valid; defrag/reset bumps the generation. Pass NULL to pop first non-deleted item. Returns 0 on success, -1 on failure |
-| `ANB_slab_iter_invalid(q, &iter)` | Return 1 if the iterator generation differs from the queue generation, 0 otherwise; this does not check item liveness |
+| `ANB_slab_peek_item_iter(q, &iter, &sz)` | Iterate in FIFO order, skipping deleted items; `sz` receives original data_len. Live-list fast path with physical fallback. Fresh iterators always restart; positioned-but-stale iterators abort |
+| `ANB_slab_pop_item(q, &iter)` | Remove the iterator's current item and rewind the cursor to its live predecessor. Ordinary pops leave other iterators valid; defrag/reset bumps the generation. Pass NULL to pop first live item. A fresh cursor pops the head (and lands back fresh). Returns 0 on success, -1 only on empty queue (resets `iter`); stale/tombstone-sitting cursors abort |
+| `ANB_slab_iter_invalid(q, &iter)` | Return 1 if the iterator is positioned and its generation differs from the queue, 0 otherwise; never aborts, unpositioned (incl. zero-init) iterators are exempt; does not check item liveness |
 
 ### Iterator usage
 
-Use `ANB_SlabIter_t` (zero-initialize) to iterate items. The iterator tracks a metadata index, state, and generation internally; offsets are derived from metadata.
+Use `ANB_SlabIter_t` (zero-initialize) to iterate items. Internally the cursor stores a resume position (`_pos`, 0 = unpositioned) and a generation stamp; its "current item" is the slot before the resume position. The full rationale lives in `decisions.md`.
 
-- **Popping while iterating is safe.** Ordinary pops do not bump the generation. `pop_item` leaves the passed iterator on the deleted item, so `ANB_slab_item_valid` is 0 and `ANB_slab_peek_item` is NULL until the next `peek_item_iter`; other saved iterators remain usable and skip tombstones. A pop may trigger defragmentation once aligned deleted bytes exceed the configured GC threshold (64 KiB by default, adjustable with `ANB_slab_set_gc_threshold_bytes`): live items are copied in order into a fresh same-capacity buffer, free space is at the tail, and the old buffers are freed. The iterator passed to that pop is repaired so the next peek continues with the next live item. Other saved non-fresh iterators go stale (version bump) and continued peeks return NULL; fresh iterators can be reused to restart. Data pointers must not be used across a pop that defragments. `ANB_slab_deleted_size(q)` reports deleted aligned bytes since the last defrag/reset.
-- **Pushing while iterating is safe for the iterator state** (metadata indices remain valid across realloc growth), but any data pointer previously returned by peek may be invalidated by a push that grows the buffer.
-- When all items are deleted, the logical write position and physical slot count reset to 0 for buffer reuse. A subsequent `peek_item_iter` call returns NULL.
-- The iterator can be saved and reused as a read cursor for queue-like consumption patterns.
+- **Fresh is exempt and faces the front.** A zero-initialized iterator is unpositioned: it never aborts and never reports stale. Both peeks initialize it through the shared `slab_iter_init_` helper — the first `peek_item` or `peek_item_iter` adopts the current generation and commits onto the first live item, so exactly one of them delivers the head (no double-delivery, no skip). `item_valid` senses the front item without committing (1 while any item is live), and `pop`/`securepop` dequeue the head and land back fresh, so `while (ANB_slab_item_valid(q, &it)) ANB_slab_pop_item(q, &it);` drains from a raw cursor forever. A *positioned* iterator whose generation no longer matches the queue (a defrag/reset it was not passed to) ABORTS on any use — peek_item_iter, pop, securepop, peek_item, item_valid. `ANB_slab_iter_invalid` is the only stale-tolerant probe: after any call that might have popped (including nested/reentrant pops), check it and re-zero the iterator to restart. Redelivery is at-least-once.
+- **Popping while iterating is safe and rewinds the cursor.** `pop_item` removes the current item and repositions the passed cursor on the popped item's live-list predecessor (or back to unpositioned when it popped the first live item — a fresh cursor then simply faces the new head), so the next `peek_item_iter` continues with the item that followed the popped one. Popping an empty queue is the only `-1` (it also resets the passed cursor to fresh); popping with a stale or tombstone-sitting cursor aborts (check `iter_invalid` then `item_valid` first). A raw cursor gated on `item_valid` is a legal drain loop: `while (ANB_slab_item_valid(q, &it)) ANB_slab_pop_item(q, &it);`. Consecutive pops without re-advancing consume predecessor items, then head items once the cursor lands fresh — that is defined behavior, not corruption. Ordinary pops do not bump the generation; other cursors survive them, report `item_valid == 0` while sitting on the new tombstone, and heal on their next `peek_item_iter` scan (Case A, e.g. with GC disabled via threshold `SIZE_MAX`).
+- **Defragmentation** fires on a pop once aligned deleted bytes exceed the GC threshold (64 KiB default; `ANB_slab_set_gc_threshold_bytes`, `SIZE_MAX` disables it): live items are copied in order into a fresh same-capacity buffer, free space is at the tail, and the old buffers are freed. The generation bumps; only the iterator passed to that pop is healed (its predecessor remapped). Data pointers must not be used across a pop that defragments. `ANB_slab_deleted_size(q)` reports deleted aligned bytes since the last defrag/reset.
+- **Pushing while iterating is safe for the cursor** (metadata indices remain valid across realloc growth), but any data pointer previously returned by peek may be invalidated by a push that grows the buffer.
+- When all items are deleted, the logical write position and physical slot count reset to 0 for buffer reuse and the generation bumps. The iterator passed to the draining pop is healed (unpositioned, generation-current) and simply resumes after future pushes — one saved cursor survives every empty/refill cycle.
+- The iterator can be saved and reused as a read cursor for queue-like consumption patterns; the canonical health check before acting on a possibly-affected cursor is: `iter_invalid` → re-zero; `item_valid` → only then pop.
 
 ### Performance notes
 
@@ -100,7 +103,7 @@ Data and metadata are stored in contiguous arrays, so cache locality is excellen
 
 - **Prefix**: `ANB_slab_` for Slab functions, `ANB_blob_` for Blob functions
 - **Internal macros**: `ANB_S_` prefix (Slab internals)
-- **Error handling**: `abort()` on precondition violations (NULL pointers, zero initial sizes, zero GC threshold, overflow, push from the slab's own data allocation). `pop_item` returns -1 on failure (empty, already deleted).
+- **Error handling**: `abort()` on precondition violations (NULL pointers, zero initial sizes, zero GC threshold, overflow, push from the slab's own data allocation, and any use of a stale or tombstone-sitting *positioned* iterator by pop, securepop, peek_item, item_valid, or peek_item_iter — unpositioned iterators face the queue front and `ANB_slab_iter_invalid` is the only stale-tolerant probe). `pop_item`/`securepop_item` return -1 only on an empty queue, and then reset the passed iterator to fresh state. See `decisions.md`.
 - **Doxygen**: All public API functions and types have Doxygen comments with `@file`, `@defgroup`, `@ingroup`, `@brief`, `@param`, `@return`, `@note`, `@warning`.
 - **Types**: Opaque types use `typedef struct ANB_Xxx ANB_Xxx_t;` pattern.
 - **NULL safety**: Destroy functions are NULL-safe. All other functions assert non-NULL.

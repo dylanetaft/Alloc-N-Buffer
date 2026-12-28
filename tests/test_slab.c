@@ -2,9 +2,33 @@
 #include "slab.h"
 #include <string.h>
 #include <stddef.h>
+#include <signal.h>
+#include <unistd.h>
+#include <sys/wait.h>
 
 /* Mirrors the alignment macro used internally by ANB_Slab. */
 #define ALIGN_UP(x) (((x) + _Alignof(max_align_t) - 1) & ~(_Alignof(max_align_t) - 1))
+
+/*
+ * abort() is the library's iterator-misuse signal and cannot be caught
+ * in-process, so run the statement in a forked child and assert it died of
+ * SIGABRT. The child operates on a copy-on-write snapshot; the parent's
+ * queue is untouched either way. POSIX-only (see decisions.md D7).
+ */
+#define TEST_ASSERT_ABORTS(stmt)                                     \
+    do {                                                             \
+        pid_t _pid = fork();                                         \
+        TEST_ASSERT_TRUE_MESSAGE(_pid != (pid_t)-1, "fork failed");  \
+        if (_pid == 0) {                                             \
+            stmt;                                                    \
+            _exit(127);                                              \
+        }                                                            \
+        int _status = 0;                                             \
+        waitpid(_pid, &_status, 0);                                  \
+        TEST_ASSERT_TRUE_MESSAGE(                                    \
+            WIFSIGNALED(_status) && WTERMSIG(_status) == SIGABRT,    \
+            "expected abort()");                                     \
+    } while (0)
 
 void setUp(void) {}
 void tearDown(void) {}
@@ -189,7 +213,7 @@ void test_pop_null_iter(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 5. Double-delete returns -1                                        */
+/* 5. Pop on empty returns -1 and resets the cursor                   */
 /* ------------------------------------------------------------------ */
 void test_double_delete(void) {
     ANB_Slab_t *q = ANB_slab_create(256);
@@ -200,8 +224,11 @@ void test_double_delete(void) {
     size_t sz;
     ANB_slab_peek_item_iter(q, &iter, &sz);
 
+    /* The pop drains the queue: reset heals the cursor to fresh state. */
     TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &iter));
+    /* The queue is now empty: -1 (recoverable) instead of an abort. */
     TEST_ASSERT_EQUAL_INT(-1, ANB_slab_pop_item(q, &iter));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q, &iter));
     TEST_ASSERT_EQUAL_size_t(0, ANB_slab_item_count(q));
 
     ANB_slab_destroy(q);
@@ -280,25 +307,45 @@ void test_iter_valid(void) {
     ANB_slab_pop_item(q, NULL);
     ANB_slab_pop_item(q, NULL);
 
-    /* Old iterator is now stale */
-    TEST_ASSERT_EQUAL_INT(0, ANB_slab_item_valid(q, &iter));
+    /* The old iterator is stale, but the queue is empty: emptiness outranks
+     * staleness, so pop/securepop reset the cursor and report -1. */
+    TEST_ASSERT_EQUAL_INT(1, ANB_slab_iter_invalid(q, &iter));
+    TEST_ASSERT_EQUAL_INT(-1, ANB_slab_pop_item(q, &iter));
+    TEST_ASSERT_EQUAL_INT(-1, ANB_slab_securepop_item(q, &iter));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q, &iter));
 
-    /* Push new data, create fresh iterator — valid again */
-    ANB_slab_push_item(q, (const uint8_t *)"ccc", 4);
+    /* The reset cursor restarts against the new generation. */
     ANB_SlabIter_t iter2 = {0};
-    ANB_slab_peek_item_iter(q, &iter2, &sz);
+    ANB_slab_push_item(q, (const uint8_t *)"ccc", 4);
+    TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &iter, &sz));
+    TEST_ASSERT_EQUAL_STRING("ccc", (const char *)ANB_slab_peek_item(q, &iter, NULL));
+    /* A still-fresh iterator faces the head: valid senses it without
+     * committing; peek_item delivers "ccc" and initializes the cursor. */
     TEST_ASSERT_EQUAL_INT(1, ANB_slab_item_valid(q, &iter2));
+    TEST_ASSERT_EQUAL_STRING("ccc", (const char *)ANB_slab_peek_item(q, &iter2, NULL));
 
-    /* Original iterator is still stale */
-    TEST_ASSERT_EQUAL_INT(0, ANB_slab_item_valid(q, &iter));
+    /* A positioned, generation-stale cursor aborts on every use once there
+     * is a live item it could mis-pop. (peek_item already positioned iter2;
+     * this call just parks it past the delivered ccc.) */
+    ANB_slab_peek_item_iter(q, &iter2, &sz);
+    ANB_slab_pop_item(q, NULL);              /* drain: reset bumps the version */
+    ANB_slab_push_item(q, (const uint8_t *)"ddd", 4);
+    TEST_ASSERT_EQUAL_INT(1, ANB_slab_iter_invalid(q, &iter2));
+    TEST_ASSERT_ABORTS((void)ANB_slab_item_valid(q, &iter2));
+    TEST_ASSERT_ABORTS((void)ANB_slab_peek_item(q, &iter2, NULL));
+    TEST_ASSERT_ABORTS((void)ANB_slab_peek_item_iter(q, &iter2, &sz));
+    TEST_ASSERT_ABORTS((void)ANB_slab_pop_item(q, &iter2));
+    TEST_ASSERT_ABORTS((void)ANB_slab_securepop_item(q, &iter2));
 
-    /* Zero-init iterator on empty queue is not valid */
+    /* Zero-init iterator on empty queue is not valid and never invalid. */
     ANB_Slab_t *q2 = ANB_slab_create(256);
     ANB_SlabIter_t iter3 = {0};
     TEST_ASSERT_EQUAL_INT(0, ANB_slab_item_valid(q2, &iter3));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q2, &iter3));
     ANB_slab_destroy(q2);
 
-    /* Iterator pointing at deleted item is not valid */
+    /* Pop rewinds the cursor to the predecessor (here: none, so fresh,
+     * which now faces the new head). */
     ANB_Slab_t *q3 = ANB_slab_create(256);
     ANB_slab_push_item(q3, (const uint8_t *)"xxx", 4);
     ANB_slab_push_item(q3, (const uint8_t *)"yyy", 4);
@@ -306,8 +353,9 @@ void test_iter_valid(void) {
     ANB_slab_peek_item_iter(q3, &iter4, &sz);
     TEST_ASSERT_EQUAL_INT(1, ANB_slab_item_valid(q3, &iter4));
     ANB_slab_pop_item(q3, &iter4);
-    /* Pop leaves the iterator on the deleted item */
-    TEST_ASSERT_EQUAL_INT(0, ANB_slab_item_valid(q3, &iter4));
+    TEST_ASSERT_EQUAL_INT(1, ANB_slab_item_valid(q3, &iter4));
+    TEST_ASSERT_EQUAL_STRING("yyy", (const char *)ANB_slab_peek_item(q3, &iter4, NULL));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q3, &iter4));
     ANB_slab_destroy(q3);
 
     ANB_slab_destroy(q);
@@ -344,9 +392,17 @@ void test_peek_item(void) {
     TEST_ASSERT_NOT_NULL(data);
     TEST_ASSERT_EQUAL_STRING("world", (const char *)data);
 
-    /* pop the item, peek_item returns NULL (deleted) */
-    ANB_slab_pop_item(q, &iter);
+    /* pop the item: the cursor rewinds onto its live predecessor */
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &iter));
+    data = ANB_slab_peek_item(q, &iter, NULL);
+    TEST_ASSERT_NOT_NULL(data);
+    TEST_ASSERT_EQUAL_STRING("hello", (const char *)data);
+
+    /* popping again consumes the predecessor (defined behavior); the queue
+     * drains and the cursor resets to fresh */
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &iter));
     TEST_ASSERT_NULL(ANB_slab_peek_item(q, &iter, NULL));
+    TEST_ASSERT_EQUAL_size_t(0, ANB_slab_item_count(q));
 
     ANB_slab_destroy(q);
 }
@@ -438,7 +494,9 @@ void test_defrag_updates_popping_iterator(void) {
     }
 
     /* Iterate, popping the first POP_FIRST items as we go. A defrag fires
-     * mid-scan; the passed iterator must land on the next live item. */
+     * mid-scan; the passed cursor is healed (here always rewound to
+     * unpositioned, since each popped item is the head), so the next peek
+     * continues with the next live item. */
     ANB_SlabIter_t iter = {0};
     size_t sz;
     uint8_t *data;
@@ -503,7 +561,11 @@ void test_deleted_size_accounting(void) {
     deleted += ALIGN_UP(lens[2]);
     TEST_ASSERT_EQUAL_size_t(deleted, ANB_slab_deleted_size(q));
 
-    /* Pop leaves the iterator on the deleted item; the next peek advances */
+    /* Pop rewinds the cursor off the deleted item (here: to none, since
+     * slot 3 was the first live item). Fresh faces the new head: peek_item
+     * initializes the cursor like the first advancing peek does — it
+     * delivers slot 4 and commits onto it, so advancing continues at
+     * slot 5. item_valid resolves the front without committing. */
     ANB_SlabIter_t iter = {0};
     size_t sz;
     TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &iter, &sz));
@@ -511,13 +573,15 @@ void test_deleted_size_accounting(void) {
     TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &iter));
     deleted += ALIGN_UP(lens[3]);
     TEST_ASSERT_EQUAL_size_t(deleted, ANB_slab_deleted_size(q));
-    TEST_ASSERT_EQUAL_INT(0, ANB_slab_item_valid(q, &iter));
-    TEST_ASSERT_NULL(ANB_slab_peek_item(q, &iter, &sz));
-    TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &iter, &sz));
+    TEST_ASSERT_EQUAL_INT(1, ANB_slab_item_valid(q, &iter));
+    TEST_ASSERT_NOT_NULL(ANB_slab_peek_item(q, &iter, &sz));
     TEST_ASSERT_EQUAL_size_t(lens[4], sz);
+    TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &iter, &sz));
+    TEST_ASSERT_EQUAL_size_t(lens[5], sz);
 
-    /* Another cursor still sitting on the deleted item is rejected and does
-     * not recount (or move). */
+    /* Another cursor sitting on the slot a just deleted is Case A: still
+     * generation-current, reported invalid, and popping it aborts without
+     * recounting (or moving). */
     ANB_SlabIter_t a = {0};
     ANB_SlabIter_t b = {0};
     TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &a, NULL));
@@ -525,9 +589,15 @@ void test_deleted_size_accounting(void) {
     TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &a));
     deleted += ALIGN_UP(lens[4]);
     size_t count_before = ANB_slab_item_count(q);
-    TEST_ASSERT_EQUAL_INT(-1, ANB_slab_pop_item(q, &b));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_item_valid(q, &b));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q, &b));
+    TEST_ASSERT_ABORTS((void)ANB_slab_pop_item(q, &b));
     TEST_ASSERT_EQUAL_size_t(deleted, ANB_slab_deleted_size(q));
     TEST_ASSERT_EQUAL_size_t(count_before, ANB_slab_item_count(q));
+
+    /* The healed b cursor advances past the tombstone it lost. */
+    TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &b, &sz));
+    TEST_ASSERT_EQUAL_size_t(lens[5], sz);
 
     /* Popping everything resets, clearing the deleted counter */
     while (ANB_slab_item_count(q) > 0) {
@@ -580,9 +650,9 @@ void test_deleted_threshold_boundary(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 14. Pop leaves the iterator on the deleted item; peek advances     */
+/* 14. Pop rewinds the cursor; the next peek advances                 */
 /* ------------------------------------------------------------------ */
-void test_pop_does_not_advance_iterator(void) {
+void test_pop_rewinds_cursor_to_predecessor(void) {
     ANB_Slab_t *q = ANB_slab_create(256);
     TEST_ASSERT_NOT_NULL(q);
 
@@ -597,24 +667,27 @@ void test_pop_does_not_advance_iterator(void) {
     TEST_ASSERT_EQUAL_size_t(2, sz);
     TEST_ASSERT_EQUAL_INT(0, memcmp(data, "aa", 2));
 
+    /* Popping the first live item rewinds the cursor to unpositioned, which
+     * faces the new head: peek_item delivers "bbb" AND commits onto it (the
+     * shared initializer), so the head is never double-delivered by a later
+     * advancing peek. item_valid only resolves the front, never commits. */
     TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &iter));
-    /* Pop does not advance: the iterator is still on the deleted item */
-    TEST_ASSERT_EQUAL_INT(0, ANB_slab_item_valid(q, &iter));
-    TEST_ASSERT_NULL(ANB_slab_peek_item(q, &iter, &sz));
-    TEST_ASSERT_EQUAL_size_t(2, ANB_slab_item_count(q));
-
-    /* Only the next peek advances to the next live item */
-    data = ANB_slab_peek_item_iter(q, &iter, &sz);
+    TEST_ASSERT_EQUAL_INT(1, ANB_slab_item_valid(q, &iter));
+    data = ANB_slab_peek_item(q, &iter, &sz);
     TEST_ASSERT_NOT_NULL(data);
     TEST_ASSERT_EQUAL_size_t(3, sz);
     TEST_ASSERT_EQUAL_INT(0, memcmp(data, "bbb", 3));
+    TEST_ASSERT_EQUAL_size_t(2, ANB_slab_item_count(q));
 
+    /* The peeked "bbb" is the cursor's current item now: popping it removes
+     * bbb and rewinds to fresh again (bbb was the head). */
     TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &iter));
     data = ANB_slab_peek_item_iter(q, &iter, &sz);
     TEST_ASSERT_NOT_NULL(data);
     TEST_ASSERT_EQUAL_size_t(1, sz);
     TEST_ASSERT_EQUAL_INT(0, memcmp(data, "c", 1));
 
+    /* The final pop drains and resets the queue. */
     TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &iter));
     TEST_ASSERT_EQUAL_size_t(0, ANB_slab_item_count(q));
 
@@ -622,9 +695,9 @@ void test_pop_does_not_advance_iterator(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 15. Stale saved iterator returns NULL after defrag                 */
+/* 15. Stale saved iterator aborts after defrag                       */
 /* ------------------------------------------------------------------ */
-void test_defrag_stale_iterator_returns_null(void) {
+void test_defrag_stale_iterator_aborts(void) {
     enum { N = 3000, LEN = 32 };
     char buf[LEN];
     char expected[LEN];
@@ -632,8 +705,8 @@ void test_defrag_stale_iterator_returns_null(void) {
     ANB_Slab_t *q = ANB_slab_create(4096);
     TEST_ASSERT_NOT_NULL(q);
 
-    /* Zero-length first item: a cursor left on it must not be mistaken for
-     * a fresh iterator after a defrag bumps the version. */
+    /* Zero-length first item: a cursor positioned on it has _pos 1, not 0,
+     * so a defrag must not mistake it for a fresh iterator. */
     ANB_slab_push_item(q, (const uint8_t *)"", 0);
     for (size_t i = 0; i < N; i++) {
         _make_item(buf, i, LEN);
@@ -650,7 +723,12 @@ void test_defrag_stale_iterator_returns_null(void) {
         TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, NULL));
     }
 
-    TEST_ASSERT_NULL(ANB_slab_peek_item_iter(q, &saved, &sz));
+    /* saved is positioned on a previous generation: detected by
+     * iter_invalid, and any use aborts (the forked children leave the
+     * parent queue untouched). */
+    TEST_ASSERT_EQUAL_INT(1, ANB_slab_iter_invalid(q, &saved));
+    TEST_ASSERT_ABORTS((void)ANB_slab_peek_item_iter(q, &saved, &sz));
+    TEST_ASSERT_ABORTS((void)ANB_slab_pop_item(q, &saved));
 
     /* The remaining queue is intact and starts at item 2099. */
     ANB_SlabIter_t iter = {0};
@@ -664,9 +742,9 @@ void test_defrag_stale_iterator_returns_null(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 16. Securepop rejects a stale iterator without zeroing data        */
+/* 16. Securepop aborts a stale iterator before zeroing anything      */
 /* ------------------------------------------------------------------ */
-void test_securepop_rejects_stale_iterator(void) {
+void test_securepop_aborts_stale_iterator(void) {
     enum { N = 3000, LEN = 32 };
     char buf[LEN];
     char expected[LEN];
@@ -692,7 +770,9 @@ void test_securepop_rejects_stale_iterator(void) {
         TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, NULL));
     }
 
-    TEST_ASSERT_EQUAL_INT(-1, ANB_slab_securepop_item(q, &saved));
+    /* A stale securepop aborts before touching a single byte (decisions.md D6). */
+    TEST_ASSERT_EQUAL_INT(1, ANB_slab_iter_invalid(q, &saved));
+    TEST_ASSERT_ABORTS((void)ANB_slab_securepop_item(q, &saved));
 
     /* Front item was not zeroed: it is the original item 2100. */
     ANB_SlabIter_t iter = {0};
@@ -723,7 +803,8 @@ void test_reset_iterator_after_defrag(void) {
     }
 
     /* Pop across the defrag threshold, then reset the cursor the way
-     * _drain_stream_rx does after delivering a chunk. */
+     * _drain_stream_rx does after delivering a chunk. (The cursor is actually
+     * kept current by pop's heal; zeroing is still a legal restart.) */
     ANB_SlabIter_t iter = {0};
     size_t sz;
     for (size_t i = 0; i < 2100; i++) {
@@ -743,7 +824,7 @@ void test_reset_iterator_after_defrag(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 18. Pop then peek skips a tombstoned slot                          */
+/* 18. Rewind-to-fresh skips tombstones; tombstone-sitting pop aborts  */
 /* ------------------------------------------------------------------ */
 void test_pop_then_peek_skips_tombstone(void) {
     ANB_Slab_t *q = ANB_slab_create(256);
@@ -753,26 +834,36 @@ void test_pop_then_peek_skips_tombstone(void) {
     ANB_slab_push_item(q, (const uint8_t *)"bbb", 3);
     ANB_slab_push_item(q, (const uint8_t *)"c", 1);
 
-    /* Pop slot 1 first, via its own cursor */
+    /* Pop slot 1 first, via its own cursor; it rewinds onto slot 0. */
     ANB_SlabIter_t ib = {0};
     size_t sz;
     TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &ib, &sz));
     TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &ib, &sz));
     TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &ib));
 
-    /* Pop slot 0: the iterator stays there (deleted), not on slot 1 */
+    /* Pop slot 0 via ia: slot 0 was the first live item, so ia rewinds to
+     * unpositioned — and unpositioned now faces the new head, slot 2: both
+     * tombstones are skipped by the resolver itself. */
     ANB_SlabIter_t ia = {0};
     TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &ia, &sz));
     TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &ia));
-    TEST_ASSERT_EQUAL_INT(0, ANB_slab_item_valid(q, &ia));
-    TEST_ASSERT_NULL(ANB_slab_peek_item(q, &ia, NULL));
-    TEST_ASSERT_EQUAL_INT(-1, ANB_slab_pop_item(q, &ia));
-
-    /* The next peek skips both deleted slots and returns slot 2 */
-    uint8_t *data = ANB_slab_peek_item_iter(q, &ia, &sz);
+    TEST_ASSERT_EQUAL_INT(1, ANB_slab_item_valid(q, &ia));
+    uint8_t *data = ANB_slab_peek_item(q, &ia, &sz);
     TEST_ASSERT_NOT_NULL(data);
     TEST_ASSERT_EQUAL_size_t(1, sz);
     TEST_ASSERT_EQUAL_INT(0, memcmp(data, "c", 1));
+
+    /* peek_item delivered "c" and committed the cursor onto it (shared
+     * initializer): the advancing peek continues past it and finds none,
+     * leaving the cursor parked but generation-current. */
+    data = ANB_slab_peek_item_iter(q, &ia, &sz);
+    TEST_ASSERT_NULL(data);
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q, &ia));
+
+    /* ib is positioned on the now-dead slot 0 (Case A): reported invalid,
+     * and popping it is still misuse -> abort. */
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_item_valid(q, &ib));
+    TEST_ASSERT_ABORTS((void)ANB_slab_pop_item(q, &ib));
 
     ANB_slab_destroy(q);
 }
@@ -896,12 +987,16 @@ void test_ordinary_pops_keep_saved_iterators(void) {
     TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &third, &sz));
     TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &third, &sz));
 
-    /* Delete slot 1 through second. first remains valid; third is sitting
-     * on the deleted slot and cannot pop it a second time. */
+    /* Delete slot 1 through second: second rewinds onto slot 0 (the live
+     * predecessor) and stays generation-current. first remains on slot 0.
+     * third is sitting on the deleted slot (Case A) and cannot pop it. */
     TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &second));
     TEST_ASSERT_EQUAL_INT(1, ANB_slab_item_valid(q, &first));
+    TEST_ASSERT_EQUAL_INT(1, ANB_slab_item_valid(q, &second));
+    TEST_ASSERT_EQUAL_STRING("zero", (const char *)ANB_slab_peek_item(q, &second, NULL));
     TEST_ASSERT_EQUAL_INT(0, ANB_slab_item_valid(q, &third));
-    TEST_ASSERT_EQUAL_INT(-1, ANB_slab_pop_item(q, &third));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q, &third));
+    TEST_ASSERT_ABORTS((void)ANB_slab_pop_item(q, &third));
 
     uint8_t *data = ANB_slab_peek_item_iter(q, &first, &sz);
     TEST_ASSERT_NOT_NULL(data);
@@ -987,16 +1082,21 @@ void test_defrag_heals_only_passed_iterator(void) {
     TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &saved, &sz));
     TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &popper, &sz));
 
-    /* The second pop crosses the threshold and compacts b out of the queue. */
+    /* The second pop crosses the threshold and compacts b out of the queue.
+     * Both popped items were the first live item, so the popper heals to
+     * unpositioned-but-current; saved is from the previous generation. */
     TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &popper));
-    TEST_ASSERT_NULL(ANB_slab_peek_item_iter(q, &saved, &sz));
-    TEST_ASSERT_EQUAL_INT(0, ANB_slab_item_valid(q, &saved));
-    TEST_ASSERT_NULL(ANB_slab_peek_item(q, &popper, &sz));
-    TEST_ASSERT_EQUAL_INT(0, ANB_slab_item_valid(q, &popper));
-
-    uint8_t *data = ANB_slab_peek_item_iter(q, &popper, &sz);
+    TEST_ASSERT_EQUAL_INT(1, ANB_slab_iter_invalid(q, &saved));
+    TEST_ASSERT_ABORTS((void)ANB_slab_peek_item_iter(q, &saved, &sz));
+    /* The popper healed to fresh and faces the new head: item_valid is a
+     * pure sensor (no commit); peek_item delivers c AND commits onto it,
+     * so the advancing loop continues with d. */
+    TEST_ASSERT_EQUAL_INT(1, ANB_slab_item_valid(q, &popper));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q, &popper));
+    uint8_t *data = ANB_slab_peek_item(q, &popper, &sz);
     TEST_ASSERT_NOT_NULL(data);
     TEST_ASSERT_EQUAL_INT('c', data[0]);
+
     data = ANB_slab_peek_item_iter(q, &popper, &sz);
     TEST_ASSERT_NOT_NULL(data);
     TEST_ASSERT_EQUAL_INT('d', data[0]);
@@ -1008,9 +1108,9 @@ void test_defrag_heals_only_passed_iterator(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 24. Final-pop reset invalidates a saved iterator                   */
+/* 24. Final-pop reset heals the cursor it was passed                 */
 /* ------------------------------------------------------------------ */
-void test_final_pop_reset_invalidates_saved_iterator(void) {
+void test_final_pop_reset_heals_passed_iterator(void) {
     ANB_Slab_t *q = ANB_slab_create(64);
     TEST_ASSERT_NOT_NULL(q);
     ANB_slab_push_item(q, (const uint8_t *)"old", 4);
@@ -1018,14 +1118,29 @@ void test_final_pop_reset_invalidates_saved_iterator(void) {
     ANB_SlabIter_t saved = {0};
     size_t sz;
     TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &saved, &sz));
+
+    /* A bystander cursor that never pops will not survive the reset. */
+    ANB_SlabIter_t bystander = {0};
+    TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &bystander, &sz));
+
+    /* Draining the queue via saved resets it and heals saved in one step. */
     TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &saved));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q, &saved));
 
     ANB_slab_push_item(q, (const uint8_t *)"new", 4);
-    TEST_ASSERT_EQUAL_INT(0, ANB_slab_item_valid(q, &saved));
-    TEST_ASSERT_NULL(ANB_slab_peek_item_iter(q, &saved, &sz));
+    /* The healed cursor is fresh, and fresh faces the front: item_valid
+     * senses "new" without committing, and peek_item delivers it while
+     * initializing the cursor onto it (the shared first-delivery). */
+    TEST_ASSERT_EQUAL_INT(1, ANB_slab_item_valid(q, &saved));
+    uint8_t *data = ANB_slab_peek_item(q, &saved, NULL);
+    TEST_ASSERT_EQUAL_STRING("new", (const char *)data);
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q, &saved));
+
+    /* bystander was positioned when the reset bumped the generation. */
+    TEST_ASSERT_EQUAL_INT(1, ANB_slab_iter_invalid(q, &bystander));
 
     ANB_SlabIter_t fresh = {0};
-    uint8_t *data = ANB_slab_peek_item_iter(q, &fresh, &sz);
+    data = ANB_slab_peek_item_iter(q, &fresh, &sz);
     TEST_ASSERT_NOT_NULL(data);
     TEST_ASSERT_EQUAL_STRING("new", (const char *)data);
 
@@ -1076,25 +1191,36 @@ void test_zero_length_items_and_metadata_growth(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 26. Fresh-origin pop iterator remains restartable                  */
+/* 26. Raw pop drains the head; the healed cursor survives the reset   */
 /* ------------------------------------------------------------------ */
-void test_fresh_origin_pop_restarts_after_reset(void) {
+void test_healed_cursor_survives_reset(void) {
     ANB_Slab_t *q = ANB_slab_create(64);
     TEST_ASSERT_NOT_NULL(q);
     ANB_slab_push_item(q, (const uint8_t *)"a", 2);
     ANB_slab_push_item(q, (const uint8_t *)"b", 2);
 
-    ANB_SlabIter_t iter = {0};
-    TEST_ASSERT_EQUAL_INT(1, ANB_slab_item_valid(q, &iter));
-    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &iter));
-    TEST_ASSERT_EQUAL_INT(0, ANB_slab_item_valid(q, &iter));
-
-    /* The second pop empties and resets the queue. */
-    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, NULL));
-    ANB_slab_push_item(q, (const uint8_t *)"c", 2);
-
+    /* A fresh (zero-init) cursor faces the queue front: raw pop takes "a"
+     * and lands back fresh; securepop takes "b", drains, and the reset
+     * heals the cursor to generation-current unpositioned state. */
+    ANB_SlabIter_t raw = {0};
     size_t sz;
-    uint8_t *data = ANB_slab_peek_item_iter(q, &iter, &sz);
+    TEST_ASSERT_EQUAL_INT(1, ANB_slab_item_valid(q, &raw));
+    TEST_ASSERT_EQUAL_STRING("a", (const char *)ANB_slab_peek_item(q, &raw, &sz));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &raw));
+    TEST_ASSERT_EQUAL_size_t(1, ANB_slab_item_count(q));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_securepop_item(q, &raw));
+    TEST_ASSERT_EQUAL_size_t(0, ANB_slab_item_count(q));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q, &raw));
+
+    /* Empty is the recoverable -1, never an abort, for raw cursors too. */
+    TEST_ASSERT_EQUAL_INT(-1, ANB_slab_pop_item(q, &raw));
+    TEST_ASSERT_EQUAL_INT(-1, ANB_slab_securepop_item(q, &raw));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q, &raw));
+
+    /* Refill: the same cursor restarts against the new generation. */
+    ANB_slab_push_item(q, (const uint8_t *)"c", 2);
+    TEST_ASSERT_EQUAL_INT(1, ANB_slab_item_valid(q, &raw));
+    uint8_t *data = ANB_slab_peek_item_iter(q, &raw, &sz);
     TEST_ASSERT_NOT_NULL(data);
     TEST_ASSERT_EQUAL_STRING("c", (const char *)data);
 
@@ -1102,9 +1228,9 @@ void test_fresh_origin_pop_restarts_after_reset(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 27. Pending defrag cursor handles a deleted resume target          */
+/* 27. Healed defrag cursor survives later deletion of its resume     */
 /* ------------------------------------------------------------------ */
-void test_pending_iterator_handles_deleted_target(void) {
+void test_healed_cursor_survives_resume_deletion(void) {
     ANB_Slab_t *q = ANB_slab_create(256);
     TEST_ASSERT_NOT_NULL(q);
     ANB_slab_set_gc_threshold_bytes(q, 1);
@@ -1116,9 +1242,13 @@ void test_pending_iterator_handles_deleted_target(void) {
     ANB_SlabIter_t iter = {0};
     size_t sz;
     TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &iter, &sz));
-    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &iter));
 
-    /* Prevent a second defrag, then delete the pending target b. */
+    /* Pop a: crosses the threshold, defrags, and heals iter to
+     * unpositioned (a was the first live item). */
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &iter));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q, &iter));
+
+    /* Prevent a second defrag, then delete what would be the resume item. */
     ANB_slab_set_gc_threshold_bytes(q, SIZE_MAX);
     TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, NULL));
 
@@ -1146,9 +1276,10 @@ void test_iter_invalid(void) {
     TEST_ASSERT_EQUAL_INT(1, ANB_slab_item_valid(q, &iter));
 
     TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &iter));
-    /* The item is deleted, but the iterator generation is unchanged. */
+    /* The item is deleted, but the iterator generation is unchanged; the
+     * rewind left the cursor fresh, and fresh faces the remaining "b". */
     TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q, &iter));
-    TEST_ASSERT_EQUAL_INT(0, ANB_slab_item_valid(q, &iter));
+    TEST_ASSERT_EQUAL_INT(1, ANB_slab_item_valid(q, &iter));
 
     TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &iter, &sz));
     TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q, &iter));
@@ -1157,9 +1288,287 @@ void test_iter_invalid(void) {
 
     ANB_slab_push_item(q, (const uint8_t *)"c", 2);
     ANB_SlabIter_t fresh = {0};
-    TEST_ASSERT_EQUAL_INT(1, ANB_slab_iter_invalid(q, &fresh));
+    /* Zero-init is unpositioned: exempt from the generation gate, never
+     * invalid even though its stamp predates the queue. */
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q, &fresh));
     TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &fresh, &sz));
     TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q, &fresh));
+
+    ANB_slab_destroy(q);
+}
+
+/* ------------------------------------------------------------------ */
+/* 29. Consecutive drains keep one cursor working across every reset  */
+/* ------------------------------------------------------------------ */
+void test_single_cursor_survives_repeated_drains(void) {
+    ANB_Slab_t *q = ANB_slab_create(64);
+    TEST_ASSERT_NOT_NULL(q);
+    ANB_SlabIter_t cur = {0};
+    size_t sz;
+
+    for (int round = 0; round < 3; ++round) {
+        char tag = (char)('a' + round);
+        for (int i = 0; i < 4; ++i) {
+            char item[2] = {tag, 0};
+            ANB_slab_push_item(q, (const uint8_t *)item, 2);
+        }
+        int seen = 0;
+        uint8_t *data;
+        while ((data = ANB_slab_peek_item_iter(q, &cur, &sz)) != NULL) {
+            TEST_ASSERT_EQUAL_INT(tag, data[0]);
+            TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &cur));
+            ++seen;
+        }
+        TEST_ASSERT_EQUAL_INT(4, seen);
+        /* Drained: the cursor stayed current through the reset. */
+        TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q, &cur));
+    }
+
+    /* One more round: the same cursor resumes at the head again. */
+    ANB_slab_push_item(q, (const uint8_t *)"x", 2);
+    uint8_t *data = ANB_slab_peek_item_iter(q, &cur, &sz);
+    TEST_ASSERT_NOT_NULL(data);
+    TEST_ASSERT_EQUAL_STRING("x", (const char *)data);
+
+    ANB_slab_destroy(q);
+}
+
+/* ------------------------------------------------------------------ */
+/* 30. A second pop without re-advancing consumes the predecessor     */
+/* ------------------------------------------------------------------ */
+void test_second_pop_consumes_predecessor(void) {
+    ANB_Slab_t *q = ANB_slab_create(64);
+    TEST_ASSERT_NOT_NULL(q);
+    ANB_slab_push_item(q, (const uint8_t *)"a", 2);
+    ANB_slab_push_item(q, (const uint8_t *)"b", 2);
+    ANB_slab_push_item(q, (const uint8_t *)"c", 2);
+
+    ANB_SlabIter_t it = {0};
+    size_t sz;
+    ANB_slab_peek_item_iter(q, &it, &sz); /* a */
+    ANB_slab_peek_item_iter(q, &it, &sz); /* b */
+
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &it)); /* pops b, lands on a */
+    TEST_ASSERT_EQUAL_STRING("a", (const char *)ANB_slab_peek_item(q, &it, NULL));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &it)); /* defined: pops a */
+    TEST_ASSERT_EQUAL_size_t(1, ANB_slab_item_count(q));
+
+    uint8_t *data = ANB_slab_peek_item_iter(q, &it, &sz);
+    TEST_ASSERT_NOT_NULL(data);
+    TEST_ASSERT_EQUAL_STRING("c", (const char *)data);
+
+    ANB_slab_destroy(q);
+}
+
+/* ------------------------------------------------------------------ */
+/* 31. Defrag off: cursors only ever age through recoverable Case A   */
+/* ------------------------------------------------------------------ */
+void test_gc_off_cursor_recovery(void) {
+    enum { N = 40 };
+    ANB_Slab_t *q = ANB_slab_create(1024);
+    TEST_ASSERT_NOT_NULL(q);
+    ANB_slab_set_gc_threshold_bytes(q, SIZE_MAX);
+
+    for (int i = 0; i < N; ++i) {
+        uint8_t byte = (uint8_t)i;
+        ANB_slab_push_item(q, &byte, 1);
+    }
+
+    /* A second cursor eats the first half of the queue. */
+    ANB_SlabIter_t eater = {0};
+    size_t sz;
+    for (int i = 0; i < N / 2; ++i) {
+        TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &eater, &sz));
+        TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &eater));
+    }
+    TEST_ASSERT_EQUAL_size_t(N / 2, ANB_slab_item_count(q));
+    /* With GC off and the queue not drained, no generation change happened:
+     * untouched cursors stay current (Case A only). */
+    ANB_SlabIter_t outer = {0};
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q, &outer));
+
+    uint8_t *data = ANB_slab_peek_item_iter(q, &outer, &sz);
+    TEST_ASSERT_NOT_NULL(data);
+    TEST_ASSERT_EQUAL_INT(N / 2, data[0]); /* first survivor: item 20 */
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, NULL)); /* eats 20 behind it */
+
+    /* outer is now Case A: tombstoned anchor, same generation. The scan
+     * heals it onto item 21. */
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q, &outer));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_item_valid(q, &outer));
+    data = ANB_slab_peek_item_iter(q, &outer, &sz);
+    TEST_ASSERT_NOT_NULL(data);
+    TEST_ASSERT_EQUAL_INT(21, data[0]);
+
+    /* Two more eaten from ahead: the forward scan skips both tombstones. */
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, NULL));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, NULL));
+    data = ANB_slab_peek_item_iter(q, &outer, &sz);
+    TEST_ASSERT_NOT_NULL(data);
+    TEST_ASSERT_EQUAL_INT(23, data[0]);
+
+    /* Drain the rest; the reset bump is now visible via iter_invalid. */
+    while (ANB_slab_item_count(q) > 0) {
+        TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, NULL));
+    }
+    TEST_ASSERT_EQUAL_INT(1, ANB_slab_iter_invalid(q, &outer));
+
+    ANB_slab_destroy(q);
+}
+
+/* ------------------------------------------------------------------ */
+/* 32. Reentrant popping: outer cursor recovers via iter_invalid      */
+/* ------------------------------------------------------------------ */
+void test_reentrant_pop_defrag_recovery(void) {
+    enum { TOTAL = 40, INNER_POPS = 30 };
+    ANB_Slab_t *q = ANB_slab_create(256);
+    TEST_ASSERT_NOT_NULL(q);
+    ANB_slab_set_gc_threshold_bytes(q, 1); /* every pop defrags */
+
+    for (int i = 0; i < TOTAL; ++i) {
+        uint8_t byte = (uint8_t)i;
+        ANB_slab_push_item(q, &byte, 1);
+    }
+
+    /* Outer takes one item, then calls "inner" code that pops with another
+     * cursor until the queue shrinks, defragmenting as it goes. */
+    ANB_SlabIter_t outer = {0};
+    size_t sz;
+    uint8_t *data = ANB_slab_peek_item_iter(q, &outer, &sz);
+    TEST_ASSERT_NOT_NULL(data);
+    TEST_ASSERT_EQUAL_INT(0, data[0]);
+
+    ANB_SlabIter_t inner = {0};
+    for (int i = 0; i < INNER_POPS; ++i) {
+        TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &inner, &sz));
+        TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &inner));
+    }
+
+    /* Documented recovery: check, re-zero, restart (at-least-once). */
+    if (ANB_slab_iter_invalid(q, &outer)) {
+        outer = (ANB_SlabIter_t){0};
+    }
+    int seen = 0, prev = -1, ordered = 1;
+    while ((data = ANB_slab_peek_item_iter(q, &outer, &sz)) != NULL) {
+        int v = data[0];
+        if (prev >= 0 && v <= prev) ordered = 0; /* no repeats, no skips */
+        prev = v;
+        ++seen;
+    }
+    TEST_ASSERT_EQUAL_INT(1, ordered);
+    TEST_ASSERT_EQUAL_size_t(TOTAL - INNER_POPS, ANB_slab_item_count(q));
+    TEST_ASSERT_EQUAL_INT(TOTAL - INNER_POPS, seen);
+
+    ANB_slab_destroy(q);
+}
+
+/* ------------------------------------------------------------------ */
+/* 33. Defrag heals a mid-queue cursor onto its remapped predecessor  */
+/* ------------------------------------------------------------------ */
+void test_defrag_heals_to_remapped_predecessor(void) {
+    enum { N = 8 };
+    ANB_Slab_t *q = ANB_slab_create(512);
+    TEST_ASSERT_NOT_NULL(q);
+
+    uint8_t *ptrs[N];
+    for (int i = 0; i < N; ++i) {
+        uint8_t byte = (uint8_t)i;
+        ptrs[i] = ANB_slab_alloc_item(q, 1);
+        *ptrs[i] = byte;
+    }
+
+    /* Eat items 0 and 1 with a third cursor so tombstones exist at low
+     * indices; the healer's predecessor (item 3) then shifts under GC. */
+    ANB_SlabIter_t eater = {0};
+    size_t sz;
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, NULL));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, NULL));
+    (void)eater;
+
+    ANB_SlabIter_t healer = {0};
+    uint8_t *data = ANB_slab_peek_item_iter(q, &healer, &sz); /* item 2 */
+    TEST_ASSERT_EQUAL_INT(2, data[0]);
+    data = ANB_slab_peek_item_iter(q, &healer, &sz); /* item 3, predecessor */
+    TEST_ASSERT_EQUAL_INT(3, data[0]);
+    data = ANB_slab_peek_item_iter(q, &healer, &sz); /* item 4, to be popped */
+    TEST_ASSERT_EQUAL_INT(4, data[0]);
+
+    /* Pop item 4 with a low threshold so the defrag fires; the healer must
+     * land on item 3's NEW slot (two tombstones ahead of it were removed). */
+    ANB_slab_set_gc_threshold_bytes(q, 1);
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &healer));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q, &healer));
+    TEST_ASSERT_EQUAL_INT(1, ANB_slab_item_valid(q, &healer));
+    data = ANB_slab_peek_item(q, &healer, &sz);
+    TEST_ASSERT_EQUAL_INT(3, data[0]); /* current == predecessor */
+
+    /* Advancing continues with item 5 and the rest, in order, no dupes. */
+    int expected = 5;
+    while ((data = ANB_slab_peek_item_iter(q, &healer, &sz)) != NULL) {
+        TEST_ASSERT_EQUAL_INT(expected, data[0]);
+        ++expected;
+    }
+    TEST_ASSERT_EQUAL_INT(N, expected);
+
+    ANB_slab_destroy(q);
+}
+
+/* ------------------------------------------------------------------ */
+/* 34. Fresh cursor is a stable front-of-queue view                   */
+/* ------------------------------------------------------------------ */
+void test_fresh_cursor_front_of_queue_view(void) {
+    enum { N = 6 };
+    ANB_Slab_t *q = ANB_slab_create(256);
+    TEST_ASSERT_NOT_NULL(q);
+    for (int i = 0; i < N; ++i) {
+        uint8_t byte = (uint8_t)i;
+        ANB_slab_push_item(q, &byte, 1);
+    }
+
+    ANB_SlabIter_t cur = {0};
+    size_t sz;
+
+    /* Probing is idempotent after the first call: the first peek_item
+     * initializes the fresh cursor exactly like the first advancing peek
+     * (adopting the generation, committing onto the head), so repeated
+     * probes keep reporting the current head item 0. */
+    for (int i = 0; i < 3; ++i) {
+        TEST_ASSERT_EQUAL_INT(1, ANB_slab_item_valid(q, &cur));
+        uint8_t *item = ANB_slab_peek_item(q, &cur, &sz);
+        TEST_ASSERT_NOT_NULL(item);
+        TEST_ASSERT_EQUAL_INT(0, item[0]);
+        TEST_ASSERT_EQUAL_size_t(1, sz);
+    }
+
+    /* Item 0 was delivered by the probe, so advancing continues at item 1.
+     * Pop it and the cursor rewinds onto its live predecessor, item 0. */
+    uint8_t *data = ANB_slab_peek_item_iter(q, &cur, &sz);
+    TEST_ASSERT_EQUAL_INT(1, data[0]);
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &cur));
+    data = ANB_slab_peek_item(q, &cur, &sz);
+    TEST_ASSERT_EQUAL_INT(0, data[0]); /* current == predecessor */
+
+    /* Re-zero restores the front view; the gated raw drain then consumes
+     * every survivor (0, 2, 3, 4, 5) in order without ever advancing. */
+    cur = (ANB_SlabIter_t){0};
+    int drained = 0, prev_val = -1;
+    while (ANB_slab_item_valid(q, &cur)) {
+        uint8_t *item = ANB_slab_peek_item(q, &cur, &sz);
+        TEST_ASSERT_TRUE((int)item[0] > prev_val);
+        prev_val = (int)item[0];
+        TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &cur));
+        ++drained;
+    }
+    TEST_ASSERT_EQUAL_INT(N - 1, drained);
+    TEST_ASSERT_EQUAL_INT(5, prev_val);
+    TEST_ASSERT_EQUAL_size_t(0, ANB_slab_item_count(q));
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q, &cur));
+
+    /* The drained cursor stays usable across the reset. */
+    ANB_slab_push_item(q, (const uint8_t *)"again", 6);
+    TEST_ASSERT_EQUAL_INT(1, ANB_slab_item_valid(q, &cur));
+    data = ANB_slab_peek_item(q, &cur, &sz);
+    TEST_ASSERT_EQUAL_STRING("again", (const char *)data);
 
     ANB_slab_destroy(q);
 }
@@ -1197,9 +1606,9 @@ int main(void) {
     RUN_TEST(test_defrag_updates_popping_iterator);
     RUN_TEST(test_deleted_size_accounting);
     RUN_TEST(test_deleted_threshold_boundary);
-    RUN_TEST(test_pop_does_not_advance_iterator);
-    RUN_TEST(test_defrag_stale_iterator_returns_null);
-    RUN_TEST(test_securepop_rejects_stale_iterator);
+    RUN_TEST(test_pop_rewinds_cursor_to_predecessor);
+    RUN_TEST(test_defrag_stale_iterator_aborts);
+    RUN_TEST(test_securepop_aborts_stale_iterator);
     RUN_TEST(test_reset_iterator_after_defrag);
     RUN_TEST(test_pop_then_peek_skips_tombstone);
     RUN_TEST(test_set_gc_threshold_early);
@@ -1207,11 +1616,17 @@ int main(void) {
     RUN_TEST(test_ordinary_pops_keep_saved_iterators);
     RUN_TEST(test_push_after_iterator_end);
     RUN_TEST(test_defrag_heals_only_passed_iterator);
-    RUN_TEST(test_final_pop_reset_invalidates_saved_iterator);
+    RUN_TEST(test_final_pop_reset_heals_passed_iterator);
     RUN_TEST(test_zero_length_items_and_metadata_growth);
-    RUN_TEST(test_fresh_origin_pop_restarts_after_reset);
-    RUN_TEST(test_pending_iterator_handles_deleted_target);
+    RUN_TEST(test_healed_cursor_survives_reset);
+    RUN_TEST(test_healed_cursor_survives_resume_deletion);
     RUN_TEST(test_iter_invalid);
+    RUN_TEST(test_single_cursor_survives_repeated_drains);
+    RUN_TEST(test_second_pop_consumes_predecessor);
+    RUN_TEST(test_gc_off_cursor_recovery);
+    RUN_TEST(test_reentrant_pop_defrag_recovery);
+    RUN_TEST(test_defrag_heals_to_remapped_predecessor);
+    RUN_TEST(test_fresh_cursor_front_of_queue_view);
     RUN_TEST(test_create_destroy);
     RUN_TEST(test_data_usable);
     RUN_TEST(test_alloc_explicit);
