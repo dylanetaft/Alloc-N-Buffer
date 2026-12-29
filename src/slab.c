@@ -57,10 +57,11 @@ static uint8_t *slab_set_item_(ANB_Slab_t *queue, ANB_SlabIter_t *iter,
     return queue->data + queue->meta[idx].offset;
 }
 
-/* Return the first live slot at or after start, else park the cursor at the
- * physical end (resume position == slot_write) and return NULL. A later push
- * reanimates the parked cursor because scanning continues from the resume
- * position. */
+/* Return the first live slot at or after start. If none exists, return NULL
+ * without changing the cursor's resume position. The caller has already
+ * established the generation; preserving that position keeps a live current
+ * item from being replaced by a trailing tombstone. A later push can be found
+ * by scanning again. */
 static uint8_t *slab_scan_(ANB_Slab_t *queue, ANB_SlabIter_t *iter,
                            size_t start, size_t *out_size) {
     if (start > queue->slot_write) start = queue->slot_write;
@@ -70,8 +71,6 @@ static uint8_t *slab_scan_(ANB_Slab_t *queue, ANB_SlabIter_t *iter,
         }
     }
 
-    iter->_pos = queue->slot_write;
-    iter->_version = queue->version;
     return NULL;
 }
 
@@ -101,15 +100,10 @@ static size_t slab_first_live_(const ANB_Slab_t *queue) {
     return ANB_S_NIL;
 }
 
-/* Resolve the cursor's current item for the sensor and pop APIs. An
- * unpositioned (fresh) cursor faces the front of the queue: its effective
- * current item is the first live slot, resolved WITHOUT mutating the cursor
- * (peek_item handles fresh cursors through slab_iter_init_ instead, which
- * commits like the first advancing peek). A positioned cursor's current is
- * the live slot before its resume position. Returns 0 when there is no
- * current item (empty queue, or tombstoned/parked on a dead slot); ABORTS
- * when the cursor is positioned on a stale generation (precondition
- * violation, see decisions.md D1). */
+/* Resolve the current item without mutating the cursor. Fresh cursors face
+ * the queue front; positioned cursors use the slot before their resume
+ * position. Return 0 for an empty queue or dead anchor, and abort on a
+ * stale generation. */
 static int slab_anchor_(const ANB_Slab_t *queue, const ANB_SlabIter_t *iter,
                         size_t *idx) {
     if (iter->_pos == 0) {
@@ -127,10 +121,8 @@ static int slab_anchor_(const ANB_Slab_t *queue, const ANB_SlabIter_t *iter,
     return 1;
 }
 
-/* Resolve the cursor's current item for pop APIs: aborts unless the cursor
- * resolves to a live item of the current generation (decisions.md D1/D2).
- * A fresh cursor on a non-empty queue pops the head and, via the rewind
- * rule's NIL case, lands back fresh. */
+/* Return the current live item for pop APIs, or abort if none is usable.
+ * A fresh cursor pops the head and lands back fresh. */
 static size_t slab_current_(const ANB_Slab_t *queue,
                             const ANB_SlabIter_t *iter) {
     size_t idx;
@@ -310,10 +302,9 @@ uint8_t *ANB_slab_peek_item_iter(ANB_Slab_t *queue, ANB_SlabIter_t *iter,
     return slab_scan_(queue, iter, iter->_pos, out_size);
 }
 
-/* Compact live items, rebuild metadata links, and heal the popping cursor:
- * park it on the (remapped) live predecessor of the popped item, or make it
- * unpositioned when the popped item was the first live item. Other cursors
- * go stale via the version bump (decisions.md D2/D5). */
+/* Compact live items, rebuild links, and heal the popping cursor onto its
+ * remapped predecessor, or make it fresh if it was the head. Other positioned
+ * cursors become stale when the generation changes. */
 static void slab_defrag_(ANB_Slab_t *queue, ANB_SlabIter_t *iter,
                          size_t heal_old_idx) {
     uint8_t *new_data = (uint8_t *)malloc(queue->size);
@@ -378,9 +369,8 @@ static void slab_defrag_(ANB_Slab_t *queue, ANB_SlabIter_t *iter,
 int ANB_slab_pop_item(ANB_Slab_t *queue, ANB_SlabIter_t *iter) {
     if (!queue) abort();
 
-    /* Empty queue: the only recoverable pop failure. Reset the cursor so a
-     * long-lived queue loop can continue; emptiness outranks staleness
-     * because there is no live item to misuse (decisions.md D3). */
+    /* Empty is the only recoverable pop failure: reset the cursor and return
+     * -1, even if it was stale. */
     if (queue->count == 0) {
         if (iter) {
             iter->_pos = 0;
@@ -450,9 +440,8 @@ int ANB_slab_pop_item(ANB_Slab_t *queue, ANB_SlabIter_t *iter) {
 int ANB_slab_securepop_item(ANB_Slab_t *queue, ANB_SlabIter_t *iter) {
     if (!queue) abort();
 
-    /* Same gate as pop_item, before any bytes are touched (decisions.md D6):
-     * empty -> -1 + cursor reset; stale/tombstoned -> abort. A fresh cursor
-     * zero-resolves to the head and the pop below re-resolves identically. */
+    /* Validate before zeroing: empty resets the cursor and returns -1;
+     * otherwise, stale or tombstoned cursors abort. Fresh cursors use the head. */
     if (queue->count == 0) {
         if (iter) {
             iter->_pos = 0;

@@ -10,10 +10,9 @@
 #define ALIGN_UP(x) (((x) + _Alignof(max_align_t) - 1) & ~(_Alignof(max_align_t) - 1))
 
 /*
- * abort() is the library's iterator-misuse signal and cannot be caught
- * in-process, so run the statement in a forked child and assert it died of
- * SIGABRT. The child operates on a copy-on-write snapshot; the parent's
- * queue is untouched either way. POSIX-only (see decisions.md D7).
+ * abort() cannot be caught in-process, so run the statement in a forked child
+ * and assert SIGABRT. The child uses a copy-on-write snapshot, leaving the
+ * parent's queue untouched. This helper is POSIX-only.
  */
 #define TEST_ASSERT_ABORTS(stmt)                                     \
     do {                                                             \
@@ -770,7 +769,7 @@ void test_securepop_aborts_stale_iterator(void) {
         TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, NULL));
     }
 
-    /* A stale securepop aborts before touching a single byte (decisions.md D6). */
+    /* A stale securepop aborts before zeroing any data. */
     TEST_ASSERT_EQUAL_INT(1, ANB_slab_iter_invalid(q, &saved));
     TEST_ASSERT_ABORTS((void)ANB_slab_securepop_item(q, &saved));
 
@@ -1574,6 +1573,69 @@ void test_fresh_cursor_front_of_queue_view(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* 35. A failed advance preserves a clean tail cursor                  */
+/* ------------------------------------------------------------------ */
+void test_failed_advance_preserves_tail_item(void) {
+    ANB_Slab_t *q = ANB_slab_create(64);
+    ANB_SlabIter_t iter = {0};
+    size_t sz;
+    uint8_t *data;
+
+    ANB_slab_push_item(q, (const uint8_t *)"a", 2);
+    TEST_ASSERT_NOT_NULL(ANB_slab_peek_item_iter(q, &iter, &sz));
+    TEST_ASSERT_NULL(ANB_slab_peek_item_iter(q, &iter, &sz));
+    TEST_ASSERT_EQUAL_INT(1, ANB_slab_item_valid(q, &iter));
+
+    data = ANB_slab_peek_item(q, &iter, &sz);
+    TEST_ASSERT_NOT_NULL(data);
+    TEST_ASSERT_EQUAL_STRING("a", (const char *)data);
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &iter));
+    TEST_ASSERT_EQUAL_size_t(0, ANB_slab_item_count(q));
+
+    ANB_slab_destroy(q);
+}
+
+/* ------------------------------------------------------------------ */
+/* 36. A failed advance preserves a live predecessor                   */
+/* ------------------------------------------------------------------ */
+void test_failed_advance_preserves_predecessor(void) {
+    const char *items[] = {"a", "b", "c", "d"};
+    ANB_Slab_t *q = ANB_slab_create(64);
+    ANB_SlabIter_t iter = {0};
+    size_t sz;
+    uint8_t *data;
+
+    ANB_slab_set_gc_threshold_bytes(q, SIZE_MAX);
+    for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); ++i) {
+        ANB_slab_push_item(q, (const uint8_t *)items[i], 2);
+    }
+
+    for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); ++i) {
+        data = ANB_slab_peek_item_iter(q, &iter, &sz);
+        TEST_ASSERT_NOT_NULL(data);
+        TEST_ASSERT_EQUAL_STRING(items[i], (const char *)data);
+    }
+
+    /* Pop d and rewind to c, then scan across d's tombstone. */
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &iter));
+    TEST_ASSERT_NULL(ANB_slab_peek_item_iter(q, &iter, &sz));
+    TEST_ASSERT_EQUAL_INT(1, ANB_slab_item_valid(q, &iter));
+
+    data = ANB_slab_peek_item(q, &iter, &sz);
+    TEST_ASSERT_NOT_NULL(data);
+    TEST_ASSERT_EQUAL_STRING("c", (const char *)data);
+    TEST_ASSERT_EQUAL_INT(0, ANB_slab_pop_item(q, &iter));
+
+    /* A failed advance does not prevent a later push from being found. */
+    ANB_slab_push_item(q, (const uint8_t *)"e", 2);
+    data = ANB_slab_peek_item_iter(q, &iter, &sz);
+    TEST_ASSERT_NOT_NULL(data);
+    TEST_ASSERT_EQUAL_STRING("e", (const char *)data);
+
+    ANB_slab_destroy(q);
+}
+
+/* ------------------------------------------------------------------ */
 /* Blob test declarations                                             */
 /* ------------------------------------------------------------------ */
 void test_create_destroy(void);
@@ -1627,6 +1689,8 @@ int main(void) {
     RUN_TEST(test_reentrant_pop_defrag_recovery);
     RUN_TEST(test_defrag_heals_to_remapped_predecessor);
     RUN_TEST(test_fresh_cursor_front_of_queue_view);
+    RUN_TEST(test_failed_advance_preserves_tail_item);
+    RUN_TEST(test_failed_advance_preserves_predecessor);
     RUN_TEST(test_create_destroy);
     RUN_TEST(test_data_usable);
     RUN_TEST(test_alloc_explicit);

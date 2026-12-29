@@ -19,6 +19,7 @@ You can also store structs as headers next to variable-length binary data within
 
 ```c
 #include "slab.h"
+#include <stdio.h>
 
 ANB_Slab_t *q = ANB_slab_create(1024);
 
@@ -34,7 +35,10 @@ ANB_SlabIter_t iter = {0};
 size_t item_size;
 uint8_t *data;
 while ((data = ANB_slab_peek_item_iter(q, &iter, &item_size)) != NULL) {
-    printf("%.*s\n", (int)item_size, data);
+    if (item_size > 0) {
+        fwrite(data, 1, item_size, stdout);
+    }
+    putchar('\n');
 }
 
 // Pop first non-deleted item
@@ -111,6 +115,7 @@ As bytes are aligned, you may directly cast the returned pointer to a struct typ
 
 ```c
 #include "blob.h"
+#include <stdio.h>
 
 ANB_Blob_t *b = ANB_blob_create(1024);
 
@@ -122,7 +127,8 @@ printf("bytes written: %zu\n", ANB_blob_data_len(b));  // 12
 
 // Read the data
 uint8_t *data = ANB_blob_data(b);
-printf("%.*s\n", (int)ANB_blob_data_len(b), data);
+fwrite(data, 1, ANB_blob_data_len(b), stdout);
+putchar('\n');
 
 // Reset position to 0 (data remains in buffer)
 ANB_blob_reset(b);

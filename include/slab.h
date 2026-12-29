@@ -172,6 +172,8 @@ typedef struct ANB_SlabIter {
  * @note Advances iter past the next live item on each call. Live-list links
  *       provide a fast path; a cursor whose current item was deleted by
  *       another cursor scans forward and heals.
+ * @note If no next live item exists, returns NULL without changing the
+ *       cursor's resume position; a later push can be found by advancing again.
  * @note A fresh iterator is initialized through the same helper used by
  *       ANB_slab_peek_item: it adopts the current generation and commits
  *       onto the head item. Since both peeks share that initialization, an
