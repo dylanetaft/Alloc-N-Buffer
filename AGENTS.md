@@ -23,7 +23,7 @@ cmake -B build -DBUILD_FUZZ=ON && cmake --build build --target fuzz_slab
 - **Implementation**: `src/slab.c`, `src/blob.c` -- struct definitions, all functions
 - **Tests**: `tests/test_slab.c`, `tests/test_blob.c` -- Unity framework tests
 - **Fuzzer**: `fuzz/fuzz_slab.c` -- libFuzzer harness
-- **Design record**: `decisions.md` -- rationale for the slab iterator/GC contract; consult before changing iterator or abort semantics
+- **Design record**: the `ANB_SlabIter_t` doc block in `include/slab.h` -- the living slab iterator/GC contract; consult before changing iterator or abort semantics
 
 CMake produces both static (`allocnbuffer_static`) and shared (`allocnbuffer_shared`) libraries from a single object library. Source files are collected via `GLOB_RECURSE` on `src/*.c`, so new `.c` files are auto-included.
 
@@ -57,7 +57,9 @@ Internally, a single `ANB_SlabMeta[]` array tracks each slot's data offset, orig
 
 ### Iterator usage
 
-Use `ANB_SlabIter_t` (zero-initialize) to iterate items. Internally the cursor stores a resume position (`_pos`, 0 = unpositioned) and a generation stamp; its "current item" is the slot before the resume position. The full rationale lives in `decisions.md`.
+Use `ANB_SlabIter_t` (zero-initialize) to iterate items. Internally the cursor stores a resume position (`_pos`, 0 = unpositioned) and a generation stamp; its "current item" is the slot before the resume position. The full contract lives in the `ANB_SlabIter_t` doc block in `include/slab.h`.
+
+- **Sensor roles.** `item_valid` answers "did another cursor pop the item I am sitting on?" (a cursor positioned on a tombstone reports 0, and popping it aborts); `iter_invalid` answers "did a defrag/reset remap the slot indices under me?" (generation changed → re-zero and restart, at-least-once). The end-of-iteration signal is `peek_item_iter` returning NULL, not `item_valid == 0`: after that NULL, a cursor that is neither stale nor tombstone-sitting is anchored on the queue's tail item, which `peek_item` still reports and `pop_item` can legally remove.
 
 - **Fresh is exempt and faces the front.** A zero-initialized iterator is unpositioned: it never aborts and never reports stale. Both peeks initialize it through the shared `slab_iter_init_` helper — the first `peek_item` or `peek_item_iter` adopts the current generation and commits onto the first live item, so exactly one of them delivers the head (no double-delivery, no skip). `item_valid` senses the front item without committing (1 while any item is live), and `pop`/`securepop` dequeue the head and land back fresh, so `while (ANB_slab_item_valid(q, &it)) ANB_slab_pop_item(q, &it);` drains from a raw cursor forever. A *positioned* iterator whose generation no longer matches the queue (a defrag/reset it was not passed to) ABORTS on any use — peek_item_iter, pop, securepop, peek_item, item_valid. `ANB_slab_iter_invalid` is the only stale-tolerant probe: after any call that might have popped (including nested/reentrant pops), check it and re-zero the iterator to restart. Redelivery is at-least-once.
 - **Popping while iterating is safe and rewinds the cursor.** `pop_item` removes the current item and repositions the passed cursor on the popped item's live-list predecessor (or back to unpositioned when it popped the first live item — a fresh cursor then simply faces the new head), so the next `peek_item_iter` continues with the item that followed the popped one. Popping an empty queue is the only `-1` (it also resets the passed cursor to fresh); popping with a stale or tombstone-sitting cursor aborts (check `iter_invalid` then `item_valid` first). A raw cursor gated on `item_valid` is a legal drain loop: `while (ANB_slab_item_valid(q, &it)) ANB_slab_pop_item(q, &it);`. Consecutive pops without re-advancing consume predecessor items, then head items once the cursor lands fresh — that is defined behavior, not corruption. Ordinary pops do not bump the generation; other cursors survive them, report `item_valid == 0` while sitting on the new tombstone, and heal on their next `peek_item_iter` scan (Case A, e.g. with GC disabled via threshold `SIZE_MAX`).
@@ -70,7 +72,7 @@ Use `ANB_SlabIter_t` (zero-initialize) to iterate items. Internally the cursor s
 
 Data and metadata are stored in contiguous arrays, so cache locality is excellent compared to a linked list. No per-item heap allocations. Live-list links provide a fast iteration path, while tombstoned cursors use a physical-scan fallback for correctness.
 
-- `peek_item_iter`: O(1) fast path for a live cursor with a valid next link; a tombstoned cursor may scan forward (O(n) worst case)
+- `peek_item_iter`: O(1) fast path for a live cursor with a valid next link; a tombstoned cursor may scan forward (O(n) worst case). A cursor parked on the tail by a failed advance still picks up the next pushed item in O(1) via the tail's next link
 - `pop_item` with iter: O(1) for an ordinary pop; defragmentation is O(n)
 - `pop_item` with NULL: O(1) for an ordinary pop using `head`; defragmentation is O(n)
 
@@ -103,7 +105,7 @@ Data and metadata are stored in contiguous arrays, so cache locality is excellen
 
 - **Prefix**: `ANB_slab_` for Slab functions, `ANB_blob_` for Blob functions
 - **Internal macros**: `ANB_S_` prefix (Slab internals)
-- **Error handling**: `abort()` on precondition violations (NULL pointers, zero initial sizes, zero GC threshold, overflow, push from the slab's own data allocation, and any use of a stale or tombstone-sitting *positioned* iterator by pop, securepop, peek_item, item_valid, or peek_item_iter — unpositioned iterators face the queue front and `ANB_slab_iter_invalid` is the only stale-tolerant probe). `pop_item`/`securepop_item` return -1 only on an empty queue, and then reset the passed iterator to fresh state. See `decisions.md`.
+- **Error handling**: `abort()` on precondition violations (NULL pointers, zero initial sizes, zero GC threshold, overflow, push from the slab's own data allocation, and any use of a stale or tombstone-sitting *positioned* iterator by pop, securepop, peek_item, item_valid, or peek_item_iter — unpositioned iterators face the queue front and `ANB_slab_iter_invalid` is the only stale-tolerant probe). `pop_item`/`securepop_item` return -1 only on an empty queue, and then reset the passed iterator to fresh state.
 - **Doxygen**: All public API functions and types have Doxygen comments with `@file`, `@defgroup`, `@ingroup`, `@brief`, `@param`, `@return`, `@note`, `@warning`.
 - **Types**: Opaque types use `typedef struct ANB_Xxx ANB_Xxx_t;` pattern.
 - **NULL safety**: Destroy functions are NULL-safe. All other functions assert non-NULL.

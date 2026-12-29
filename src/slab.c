@@ -60,8 +60,9 @@ static uint8_t *slab_set_item_(ANB_Slab_t *queue, ANB_SlabIter_t *iter,
 /* Return the first live slot at or after start. If none exists, return NULL
  * without changing the cursor's resume position. The caller has already
  * established the generation; preserving that position keeps a live current
- * item from being replaced by a trailing tombstone. A later push can be found
- * by scanning again. */
+ * item from being replaced by a trailing tombstone. A live anchor left by a
+ * failed scan is the tail item by invariant, so the next push reaches it
+ * through the peek_item_iter fast path. */
 static uint8_t *slab_scan_(ANB_Slab_t *queue, ANB_SlabIter_t *iter,
                            size_t start, size_t *out_size) {
     if (start > queue->slot_write) start = queue->slot_write;

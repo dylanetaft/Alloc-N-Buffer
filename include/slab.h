@@ -133,7 +133,10 @@ size_t ANB_slab_deleted_size(ANB_Slab_t* queue);
  * fresh cursor, so a raw cursor gated on those two stays a stable
  * "front of queue" drain view. Once positioned, the cursor's "current item"
  * is the one most recently returned, visible via ANB_slab_peek_item and
- * popped by ANB_slab_pop_item.
+ * popped by ANB_slab_pop_item. A failed advance (peek_item_iter returning
+ * NULL) never moves the cursor: its current item stays the last delivered
+ * one, and while that item is live it is the queue's tail — peek_item still
+ * reports it and ANB_slab_pop_item can still pop it.
  *
  * Popping repositions the passed cursor on the popped item's live-list
  * predecessor (or makes it unpositioned when the popped item was the first
@@ -174,6 +177,11 @@ typedef struct ANB_SlabIter {
  *       another cursor scans forward and heals.
  * @note If no next live item exists, returns NULL without changing the
  *       cursor's resume position; a later push can be found by advancing again.
+ *       A NULL return is the end-of-iteration signal (not ANB_slab_item_valid):
+ *       after it, a cursor that is neither stale nor tombstone-sitting is
+ *       anchored on the queue's tail item, which ANB_slab_peek_item reports
+ *       and a pop may still remove. The next pushed item is reachable through
+ *       the tail's live-list link, so no rescan is needed.
  * @note A fresh iterator is initialized through the same helper used by
  *       ANB_slab_peek_item: it adopts the current generation and commits
  *       onto the head item. Since both peeks share that initialization, an
@@ -281,8 +289,12 @@ int ANB_slab_iter_invalid(ANB_Slab_t* queue, ANB_SlabIter_t *iter);
  *         generation, commits onto the head item, and returns it.
  * @note A positioned cursor is not advanced. A fresh cursor IS committed by
  *       this call, so a later peek_item_iter continues with the item after
- *       the delivered head — shared initialization means nothing is ever
- *       delivered twice and nothing is skipped.
+ *       the delivered head — the shared initialization guarantees each item
+ *       is delivered once and none skipped across a fresh-cursor handoff.
+ * @note After an exhausted advancing peek (peek_item_iter returned NULL),
+ *       this call intentionally re-reports the tail item the cursor still
+ *       anchors, so it can be popped; that is the "iteration finished,
+ *       sitting on a poppable item" state, not a redelivery bug.
  * @note ABORTS if iter is positioned with a stale generation. See
  *       ANB_slab_iter_invalid.
  */

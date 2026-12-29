@@ -324,8 +324,8 @@ void test_iter_valid(void) {
     TEST_ASSERT_EQUAL_STRING("ccc", (const char *)ANB_slab_peek_item(q, &iter2, NULL));
 
     /* A positioned, generation-stale cursor aborts on every use once there
-     * is a live item it could mis-pop. (peek_item already positioned iter2;
-     * this call just parks it past the delivered ccc.) */
+     * is a live item it could mis-pop. (iter2 was already positioned past
+     * the delivered ccc; this failed advance leaves it there.) */
     ANB_slab_peek_item_iter(q, &iter2, &sz);
     ANB_slab_pop_item(q, NULL);              /* drain: reset bumps the version */
     ANB_slab_push_item(q, (const uint8_t *)"ddd", 4);
@@ -853,8 +853,9 @@ void test_pop_then_peek_skips_tombstone(void) {
     TEST_ASSERT_EQUAL_INT(0, memcmp(data, "c", 1));
 
     /* peek_item delivered "c" and committed the cursor onto it (shared
-     * initializer): the advancing peek continues past it and finds none,
-     * leaving the cursor parked but generation-current. */
+     * initializer): the advancing peek continues past it and finds none;
+     * the failed advance leaves the cursor anchored on "c" and
+     * generation-current. */
     data = ANB_slab_peek_item_iter(q, &ia, &sz);
     TEST_ASSERT_NULL(data);
     TEST_ASSERT_EQUAL_INT(0, ANB_slab_iter_invalid(q, &ia));
