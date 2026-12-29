@@ -105,6 +105,20 @@ As bytes are aligned, you may directly cast the returned pointer to a struct typ
 - Popping and pushing while iterating are safe for cursor state. Data pointers returned by peek may be invalidated by a push that grows the buffer or by defragmentation.
 - Allocation failures abort via `abort()`.
 
+## Edge case behaviors
+
+Cursor corner cases that callers hit in practice:
+
+- **End of iteration is a NULL from `peek_item_iter`, not `item_valid == 0`.** The canonical loop is `while ((data = ANB_slab_peek_item_iter(q, &iter, &sz)) != NULL)`; NULL means "no live item after the cursor's resume position."
+- **A failed advance does not move the cursor.** After that NULL, as long as the cursor is neither stale nor sitting on a tombstone, its current item is still the last delivered one — by invariant the queue's tail item while it is live. `ANB_slab_peek_item` reports it, `item_valid` returns 1, and it can still be popped.
+- **A fresh (zero-initialized) iterator delivers the head first.** Its first `peek_item_iter` returns the first live item and commits the cursor onto it; each later call returns the next live item and commits onto that one. Calling `ANB_slab_peek_item` on a fresh cursor instead commits it onto the head as well (shared initializer) — exactly one of the two peeks delivers the head, so nothing is skipped or delivered twice.
+- **Popping rewinds the cursor to the live predecessor.** `ANB_slab_pop_item(q, &iter)` removes the cursor's current item and repositions it on the popped item's *live* predecessor (which may be several slots back, skipping tombstones), so the next `peek_item_iter` continues with the item that followed the popped one. Popping the first live item leaves the cursor unpositioned, facing the new head. Consecutive pops without re-advancing consume predecessor items, then head items — defined behavior, not corruption.
+- **Other cursors: ordinary pops do not invalidate, defrag-ing pops do.** An ordinary pop leaves every other cursor generation-current; at worst it tombstones the item a cursor is sitting on, so that cursor reports `item_valid == 0`, aborts if popped directly, and heals on its next `peek_item_iter` scan. A pop that triggers defragmentation — or the all-items-deleted reset — bumps the generation: every other *positioned* iterator goes stale (`iter_invalid` reports 1) and aborts on any use until re-zeroed. Restart delivery is then at-least-once.
+- **Empty is the only recoverable pop failure.** `pop_item`/`securepop_item` return -1 and reset the passed iterator to fresh — even a stale one; emptiness outranks staleness.
+- **Fresh cursors never abort.** An unpositioned (zero-initialized or reset) cursor is exempt from the staleness gate on every call, and `iter_invalid` never reports it. `item_valid` senses the queue head without committing the cursor, so `while (ANB_slab_item_valid(q, &it)) ANB_slab_pop_item(q, &it);` is a legal front-drain loop.
+- **A cursor parked at the tail finds later pushes.** After an exhausted iteration, the next pushed item is reachable on the following advance through the tail's live-list link — O(1), no rescan.
+- **One saved cursor can outlive the queue.** The iterator passed to a draining pop is healed (unpositioned, generation-current), so it simply resumes after future pushes and survives repeated empty-and-refill cycles.
+
 ---
 
 ## ANB_Blob — Simple contiguous byte buffer
