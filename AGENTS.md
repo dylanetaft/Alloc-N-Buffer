@@ -25,7 +25,7 @@ cmake -B build -DBUILD_FUZZ=ON && cmake --build build --target fuzz_slab
 - **Fuzzer**: `fuzz/fuzz_slab.c` -- libFuzzer harness
 - **Design record**: the `ANB_SlabIter_t` doc block in `include/slab.h` -- the living slab iterator/GC contract; consult before changing iterator or abort semantics
 
-CMake produces both static (`allocnbuffer_static`) and shared (`allocnbuffer_shared`) libraries from a single object library. Source files are collected via `GLOB_RECURSE` on `src/*.c`, so new `.c` files are auto-included.
+CMake produces one library, `allocnbuffer`. Linkage follows `BUILD_SHARED_LIBS` and defaults to static. Source files are collected via `GLOB_RECURSE` on `src/*.c`, so new `.c` files are auto-included.
 
 ## ANB_Slab
 
@@ -114,8 +114,10 @@ Data and metadata are stored in contiguous arrays, so cache locality is excellen
 
 ```cmake
 add_subdirectory(path/to/Alloc-N-Buffer)
-target_link_libraries(your_target allocnbuffer_static)
+target_link_libraries(your_target allocnbuffer::allocnbuffer)
 ```
+
+An installed package exports the same target through `find_package(allocnbuffer CONFIG REQUIRED)`.
 
 The `include/` directory is exported via `BUILD_INTERFACE`, so `#include "slab.h"` and `#include "blob.h"` work automatically.
 
